@@ -1,20 +1,19 @@
 # ============================================================
 # TASKalfa 2011 局域网打印服务 · 镜像定义
 #
-# 构建：./run.sh（内部执行 podman build -t taskalfa-print:latest .）
-# 运行：./run.sh（run.sh 负责挂载持久化数据目录，见下方 DATA）
+# 构建/运行：仓库根目录 podman-compose up（见 docker-compose.yml）
 #
 # 目录约定（重要）：
 #   项目设计文件（代码/文档/实验）→ ~/Documents/taskalfa-print（本仓库，纳入 git）
 #   持久化数据（作业/预览/jobs.json）→ ~/Documents/Docker/tasklafa_print/data
-#   数据目录不进镜像、不进 git，由 run.sh 以 -v .../data:/data:Z 挂载；
-#   挂载源路径在创建容器时写死，移动数据后必须 ./run.sh 重建容器。
+#   数据目录不进镜像、不进 git，由 docker-compose.yml 以 -v .../data:/data:Z 挂载；
+#   挂载源路径在创建容器时写死，移动数据后必须重建容器。
 #
 # 已验证环境：Fedora 45 + rootless podman 6.1.3 + quay.io（docker.io 不可达）
 # ============================================================
 FROM quay.io/fedora/fedora:latest
 
-# PYTHONUNBUFFERED：python 日志实时可见；DATA_DIR 必须与 run.sh 的挂载点一致
+# PYTHONUNBUFFERED：python 日志实时可见；DATA_DIR 必须与 compose 挂载点一致
 # TZ：fmt_ts 用 localtime 显示作业时间，容器不设会回退 UTC（差 8 小时）
 ENV LANG=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
@@ -57,7 +56,7 @@ RUN mkdir -p /data/jobs
 EXPOSE 8080
 
 # 健康检查跟随 WEB_PORT（默认 8080），与服务端读取逻辑一致。
-# 注意：podman build 默认 OCI 格式会忽略 HEALTHCHECK，run.sh 已加 --format docker。
+# 注意：podman build 默认 OCI 格式会忽略 HEALTHCHECK，构建时需 --format docker。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python3 -c "import os,urllib.request as u; u.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('WEB_PORT', '8080'), timeout=4)"
 

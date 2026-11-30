@@ -63,10 +63,10 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"ok": True})
 
-    def test_index_served(self):
+    def test_index_removed(self):
+        # 内置网页已删（前端由 print_vue 接管），后端纯 API：GET / 返回 404
         status, body = self._get("/")
-        self.assertEqual(status, 200)
-        self.assertIn(b"<!doctype html>", body[:100].lower())
+        self.assertEqual(status, 404)
 
     def test_state_offline_fast(self):
         status, body = self._get("/api/state")

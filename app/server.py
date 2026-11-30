@@ -99,7 +99,7 @@ class JobError(Exception):
 def fmt_ts(ts):
     if not ts:
         return ""
-    # 按本机时区显示（容器在 Dockerfile/run.sh 里设 TZ=Asia/Shanghai）。
+    # 按本机时区显示（容器在 Dockerfile/compose 里设 TZ=Asia/Shanghai）。
     # 旧实现 gmtime(ts+8h) 写死东八区：TZ 改成别的时区时显示就不对，
     # 且与 README 里「TZ 决定时区」的描述矛盾。
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
@@ -1030,11 +1030,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
-        if path in ("/", "/index.html"):
-            ui = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
-            with open(ui, "rb") as f:
-                self._send(200, f.read(), "text/html; charset=utf-8")
-        elif path == "/api/health":
+        if path == "/api/health":
             self._send(200, json.dumps({"ok": True}))
         elif path.startswith("/api/preview/"):
             self._serve_preview(path)
