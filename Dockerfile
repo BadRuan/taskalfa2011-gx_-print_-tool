@@ -29,7 +29,13 @@ ENV LANG=C.UTF-8 \
 #   libreoffice-impress   pptx → PDF（同上）
 #   cups-libs             滤镜运行时依赖
 #   fontconfig + Noto CJK 中文字体（否则中文变方框）
-RUN dnf -y install --setopt=install_weak_deps=False \
+# 国内网络 mirrors.fedoraproject.org 不可达（dnf 源同镜像一样走国内加速站）：
+#   dnf5 的 repo 定义在 /usr/share/dnf5/repos.d/，metalink 换中科大 USTC baseurl（USTC 布局无 /linux 段）；
+#   fedora-cisco-openh264 无国内镜像，直接禁用。
+# 构建时请加 --http-proxy=false，避免宿主 127.0.0.1 代理被透传进容器导致联网失败。
+RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https://mirrors.ustc.edu.cn/fedora|; s|^metalink=|#metalink=|' /usr/share/dnf5/repos.d/fedora*.repo \
+    && sed -i 's|^enabled=1|enabled=0|' /usr/share/dnf5/repos.d/fedora-cisco-openh264.repo \
+    && dnf -y install --setopt=install_weak_deps=False \
         python3 \
         python3-pillow \
         ghostscript \
