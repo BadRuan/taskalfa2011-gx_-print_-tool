@@ -1,20 +1,19 @@
 # ============================================================
 # TASKalfa 2011 局域网打印服务 · 镜像定义
 #
-# 构建：./run.sh（内部执行 podman build -t taskalfa-print:latest .）
-# 运行：./run.sh（run.sh 负责挂载持久化数据目录，见下方 DATA）
+# 构建/运行：仓库根目录 podman-compose up（见 docker-compose.yml）
 #
 # 目录约定（重要）：
 #   项目设计文件（代码/文档/实验）→ ~/Documents/taskalfa-print（本仓库，纳入 git）
 #   持久化数据（作业/预览/jobs.json）→ ~/Documents/Docker/tasklafa_print/data
-#   数据目录不进镜像、不进 git，由 run.sh 以 -v .../data:/data:Z 挂载；
-#   挂载源路径在创建容器时写死，移动数据后必须 ./run.sh 重建容器。
+#   数据目录不进镜像、不进 git，由 docker-compose.yml 以 -v .../data:/data:Z 挂载；
+#   挂载源路径在创建容器时写死，移动数据后必须重建容器。
 #
 # 已验证环境：Fedora 45 + rootless podman 6.1.3 + quay.io（docker.io 不可达）
 # ============================================================
 FROM quay.io/fedora/fedora:latest
 
-# PYTHONUNBUFFERED：python 日志实时可见；DATA_DIR 必须与 run.sh 的挂载点一致
+# PYTHONUNBUFFERED：python 日志实时可见；DATA_DIR 必须与 compose 挂载点一致
 # TZ：fmt_ts 用 localtime 显示作业时间，容器不设会回退 UTC（差 8 小时）
 ENV LANG=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
@@ -30,9 +29,16 @@ ENV LANG=C.UTF-8 \
 #   libreoffice-impress   pptx → PDF（同上）
 #   cups-libs             滤镜运行时依赖
 #   fontconfig + Noto CJK 中文字体（否则中文变方框）
-RUN dnf -y install --setopt=install_weak_deps=False \
+# 国内网络 mirrors.fedoraproject.org 不可达（dnf 源同镜像一样走国内加速站）：
+#   dnf5 的 repo 定义在 /usr/share/dnf5/repos.d/，metalink 换中科大 USTC baseurl（USTC 布局无 /linux 段）；
+#   fedora-cisco-openh264 无国内镜像，直接禁用。
+# 构建时请加 --http-proxy=false，避免宿主 127.0.0.1 代理被透传进容器导致联网失败。
+RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https://mirrors.ustc.edu.cn/fedora|; s|^metalink=|#metalink=|' /usr/share/dnf5/repos.d/fedora*.repo \
+    && sed -i 's|^enabled=1|enabled=0|' /usr/share/dnf5/repos.d/fedora-cisco-openh264.repo \
+    && dnf -y install --setopt=install_weak_deps=False \
         python3 \
         python3-pillow \
+        python3-pip \
         ghostscript \
         poppler-utils \
         psutils \
@@ -44,6 +50,9 @@ RUN dnf -y install --setopt=install_weak_deps=False \
         google-noto-sans-cjk-fonts \
     && dnf clean all \
     && rm -rf /var/cache/dnf
+
+# FastAPI + uvicorn（Fedora 仓库无此包，pip 安装）
+RUN pip install --no-cache-dir --break-system-packages fastapi uvicorn[standard] pydantic
 
 WORKDIR /app
 
@@ -57,10 +66,11 @@ RUN mkdir -p /data/jobs
 EXPOSE 8080
 
 # 健康检查跟随 WEB_PORT（默认 8080），与服务端读取逻辑一致。
-# 注意：podman build 默认 OCI 格式会忽略 HEALTHCHECK，run.sh 已加 --format docker。
+# 注意：podman build 默认 OCI 格式会忽略 HEALTHCHECK，构建时需 --format docker。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python3 -c "import os,urllib.request as u; u.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('WEB_PORT', '8080'), timeout=4)"
 
 # 容器内以 root 运行：rootless podman 会把它映射回宿主 uid 1000，
 # 才能写入宿主持久化目录 /data（改非 root 会 PermissionError，勿动）
-ENTRYPOINT ["python3", "-u", "/app/server.py"]
+# FastAPI 通过 uvicorn 启动；--host 0.0.0.0 允许容器外访问
+ENTRYPOINT ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """纯函数特征测试（不依赖 gs/pdfinfo/libreoffice，宿主可跑）。"""
+import asyncio
 import contextlib
 import io
 import json
@@ -10,7 +11,18 @@ import tempfile
 import time
 import unittest
 
-import server
+from app import config
+from app.errors import JobError
+from app.services import conversion, jobs, printer
+from app.services.preview import PREVIEW_DIR, build_preview
+
+try:
+    from starlette.requests import Request
+except ImportError:   # 环境豁免：宿主装不上 starlette 时 deps 测试整类跳过
+    Request = None
+
+if Request is not None:
+    from app.deps import client_ip, read_upload
 
 
 def _block(tag, body_dwords):
@@ -23,15 +35,15 @@ def _block(tag, body_dwords):
 
 class BerTests(unittest.TestCase):
     def test_ber_len(self):
-        self.assertEqual(server._ber_len(5), b"\x05")
-        self.assertEqual(server._ber_len(0x7F), b"\x7f")
-        self.assertEqual(server._ber_len(0x80), b"\x81\x80")
-        self.assertEqual(server._ber_len(300), b"\x82\x01\x2c")
+        self.assertEqual(printer._ber_len(5), b"\x05")
+        self.assertEqual(printer._ber_len(0x7F), b"\x7f")
+        self.assertEqual(printer._ber_len(0x80), b"\x81\x80")
+        self.assertEqual(printer._ber_len(300), b"\x82\x01\x2c")
 
     def test_ber_int_roundtrip(self):
         for n in (0, 1, 127, 128, 300, 65535, -1):
-            enc = server._ber_int(n)
-            tag, pos, ln = server._ber_parse(enc, 0)
+            enc = printer._ber_int(n)
+            tag, pos, ln = printer._ber_parse(enc, 0)
             self.assertEqual(tag, 0x02)
             val = int.from_bytes(enc[pos:pos + ln], "big", signed=True)
             self.assertEqual(val, n)
@@ -41,17 +53,17 @@ class BerTests(unittest.TestCase):
                     "1.3.6.1.2.1.25.3.2.1.3.1",
                     "1.3.6.1.999.200.128.7",
                     "2.999.1"):
-            enc = server._ber_oid(oid)
+            enc = printer._ber_oid(oid)
             self.assertEqual(enc[0], 0x06)
-            tag, pos, ln = server._ber_parse(enc, 0)
+            tag, pos, ln = printer._ber_parse(enc, 0)
             self.assertEqual(tag, 0x06)
-            self.assertEqual(server._oid_to_str(enc[pos:pos + ln]), oid)
+            self.assertEqual(printer._oid_to_str(enc[pos:pos + ln]), oid)
 
 
 class KpslPatchTests(unittest.TestCase):
     def test_patch_s_field_sets_0x10000(self):
         data = b"LSPK" + _block(b"S", 3) + _block(b"C", 1)
-        out = server.patch_s_field(data)
+        out = conversion.patch_s_field(data)
         # S 块 body 起点 = 4 + 12 = 16，第 3 个双字 = 24..28
         self.assertEqual(struct.unpack("<I", out[24:28])[0], 0x10000)
         # 后面的 C 块不能被动到
@@ -59,28 +71,28 @@ class KpslPatchTests(unittest.TestCase):
 
     def test_patch_s_field_skips_other_blocks(self):
         data = b"LSPK" + _block(b"C", 1) + _block(b"S", 4)
-        out = server.patch_s_field(data, val=0x20000)
+        out = conversion.patch_s_field(data, val=0x20000)
         s_body = 4 + 12 + 4 + 12          # C 块 12+4 dword 之后才是 S 块
         self.assertEqual(struct.unpack("<I", out[s_body + 8:s_body + 12])[0], 0x20000)
 
     def test_patch_s_field_no_s_block_unchanged(self):
         data = b"LSPK" + _block(b"C", 1)
-        self.assertEqual(server.patch_s_field(data), data)
+        self.assertEqual(conversion.patch_s_field(data), data)
 
     def test_patch_duplex_sets_flag(self):
         data = b"LSPK" + _block(b"S", 3) + _block(b"C", 1)
-        out = server.patch_duplex(data, 1)
+        out = conversion.patch_duplex(data, 1)
         # S 块占 4+12+12=28，C 头 28..40，C body 从 40 起，标志位 = body+2
         c_body = 4 + 12 + 12 + 12
         self.assertEqual(out[c_body + 2], 1)
-        out = server.patch_duplex(data, 0)
+        out = conversion.patch_duplex(data, 0)
         self.assertEqual(out[c_body + 2], 0)
 
 
 class RasterHeaderTests(unittest.TestCase):
     @staticmethod
     def _raster(pages, width=600, height=800, bpl=600):
-        hdr = bytearray(server.CUPS_HDR_LEN)
+        hdr = bytearray(conversion.CUPS_HDR_LEN)
         struct.pack_into("<I", hdr, 372, width)
         struct.pack_into("<I", hdr, 376, height)
         struct.pack_into("<I", hdr, 392, bpl)
@@ -96,18 +108,18 @@ class RasterHeaderTests(unittest.TestCase):
 
     def test_patch_two_pages_duplex_tumble(self):
         path = self._tmp(self._raster(2))
-        n = server.patch_raster_header(path, duplex=True, tumble=True)
+        n = conversion.patch_raster_header(path, duplex=True, tumble=True)
         self.assertEqual(n, 2)
         with open(path, "rb") as f:
             data = f.read()
         # 第 1 页头从偏移 4 开始
-        for pos in (4, 4 + server.CUPS_HDR_LEN + 600 * 800):
+        for pos in (4, 4 + conversion.CUPS_HDR_LEN + 600 * 800):
             self.assertEqual(struct.unpack("<I", data[pos + 272:pos + 276])[0], 1)
             self.assertEqual(struct.unpack("<I", data[pos + 368:pos + 372])[0], 1)
 
     def test_patch_single_page_simplex(self):
         path = self._tmp(self._raster(1))
-        n = server.patch_raster_header(path, duplex=False, tumble=False)
+        n = conversion.patch_raster_header(path, duplex=False, tumble=False)
         self.assertEqual(n, 1)
         with open(path, "rb") as f:
             data = f.read()
@@ -117,33 +129,33 @@ class RasterHeaderTests(unittest.TestCase):
     def test_patch_stops_on_invalid_header(self):
         # 第二页 bpl=0 → 只应处理第 1 页
         bad = bytearray(self._raster(2))
-        second = 4 + server.CUPS_HDR_LEN + 600 * 800
+        second = 4 + conversion.CUPS_HDR_LEN + 600 * 800
         struct.pack_into("<I", bad, second + 392, 0)
         path = self._tmp(bytes(bad))
-        self.assertEqual(server.patch_raster_header(path, True, True), 1)
+        self.assertEqual(conversion.patch_raster_header(path, True, True), 1)
 
 
 class HelperTests(unittest.TestCase):
     def test_safe_title(self):
         # 中文被剥掉，只留 ASCII 安全字符
-        self.assertEqual(server._safe_title("季度报表 v2.1_final.pdf"), "v2.1_final.pdf")
-        self.assertEqual(server._safe_title(None), "document")
-        self.assertEqual(server._safe_title("   "), "document")
-        self.assertEqual(len(server._safe_title("x" * 50)), 20)
+        self.assertEqual(conversion._safe_title("季度报表 v2.1_final.pdf"), "v2.1_final.pdf")
+        self.assertEqual(conversion._safe_title(None), "document")
+        self.assertEqual(conversion._safe_title("   "), "document")
+        self.assertEqual(len(conversion._safe_title("x" * 50)), 20)
 
     def test_page_box_known_and_fallback(self):
-        self.assertEqual(server.page_box("A4"), (571, 822))
-        self.assertEqual(server.page_box("A3"), (818, 1171))
+        self.assertEqual(conversion.page_box("A4"), (571, 822))
+        self.assertEqual(conversion.page_box("A3"), (818, 1171))
         # 未知纸张走 PAPERS 兜底（PAPERS 里没有 B5 → 按 A4 尺寸减边距）
-        w, h = server.PAPERS["A4"]
-        self.assertEqual(server.page_box("B5"), (w - 24, h - 20))
+        w, h = config.PAPERS["A4"]
+        self.assertEqual(conversion.page_box("B5"), (w - 24, h - 20))
 
     def test_to_pdf_passthrough(self):
         fd, path = tempfile.mkstemp(suffix=".pdf")
         os.write(fd, b"%PDF-1.4 test")
         os.close(fd)
         self.addCleanup(os.unlink, path)
-        self.assertEqual(server.to_pdf(path, tempfile.gettempdir()), path)
+        self.assertEqual(conversion.to_pdf(path, tempfile.gettempdir()), path)
 
     def test_merge_pdfs_single_copy(self):
         fd, src = tempfile.mkstemp(suffix=".pdf")
@@ -151,12 +163,15 @@ class HelperTests(unittest.TestCase):
         os.close(fd)
         self.addCleanup(os.unlink, src)
         out = os.path.join(tempfile.mkdtemp(), "merged.pdf")
-        server.merge_pdfs([src], out)
+        conversion.merge_pdfs([src], out)
         with open(out, "rb") as f:
             self.assertEqual(f.read(), b"%PDF-1.4 src")
 
 
+@unittest.skipUnless(Request is not None, "starlette 不在宿主环境（只读文件系统装不上，容器里会跑）")
 class MultipartTests(unittest.TestCase):
+    """multipart 提取语义：任意带 filename 的 part 算文件、中文文件名不损坏、表单值 .strip()。"""
+
     @staticmethod
     def _body(fields, files, boundary="b0undary42"):
         chunks = []
@@ -172,61 +187,139 @@ class MultipartTests(unittest.TestCase):
         chunks.append(("--%s--\r\n" % boundary).encode())
         return b"".join(chunks), "multipart/form-data; boundary=%s" % boundary
 
-    def _parse(self, fields, files):
+    @staticmethod
+    def _request(raw, ctype):
+        """构造 starlette Request：scope + receive 喂 raw multipart bytes。"""
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/print",
+            "headers": [(b"content-type", ctype.encode()),
+                        (b"content-length", str(len(raw)).encode())],
+            "client": ("127.0.0.1", 12345),
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        return Request(scope, receive)
+
+    def _read(self, fields, files):
         raw, ctype = self._body(fields, files)
-        h = server.Handler.__new__(server.Handler)
-        h.headers = {"Content-Type": ctype}
-        return h._parse_multipart(raw)
+        return asyncio.run(read_upload(self._request(raw, ctype)))
 
     def test_parse_fields_and_files(self):
-        fields, files = self._parse(
-            {"paper": "A4", "pages": "1-4", "copies": "2"},
-            {"doc.pdf": ("doc.pdf", b"%PDF-payload")})
-        self.assertEqual(fields["paper"], "A4")
-        self.assertEqual(fields["pages"], "1-4")
-        self.assertEqual(fields["copies"], "2")
-        self.assertEqual(files, [("doc.pdf", b"%PDF-payload")])
+        fields, files = self._read({"field": "  v  "},
+                                  {"a.pdf": ("first.pdf", b"%PDF-1"),
+                                   "files": ("second.pdf", b"%PDF-2")})
+        self.assertEqual(fields["field"], "v")
+        self.assertEqual(files, [("first.pdf", b"%PDF-1"),
+                                 ("second.pdf", b"%PDF-2")])
 
     def test_parse_chinese_filename(self):
-        fields, files = self._parse({}, {"报表.pdf": ("报表.pdf", b"xyz")})
-        self.assertEqual(files[0][0], "报表.pdf")
+        fields, files = self._read({}, {"报表.pdf": ("中文 名称.pdf", b"xyz")})
+        self.assertEqual(files[0][0], "中文 名称.pdf")
         self.assertEqual(fields, {})
+
+
+@unittest.skipUnless(Request is not None, "starlette 不在宿主环境（只读文件系统装不上，容器里会跑）")
+class DepsTests(unittest.TestCase):
+    """deps 共享 HTTP 依赖：来源 IP 解析与上传预检。"""
+
+    @staticmethod
+    def _request(headers=(), client=("10.0.0.9", 5000), body=None):
+        scope = {"type": "http", "headers": [(k.encode(), v.encode()) for k, v in headers]}
+        if client is not None:
+            scope["client"] = client
+
+        async def receive():
+            if body is None:
+                return {"type": "http.disconnect"}
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return Request(scope, receive)
+
+    def test_client_ip_xff_first_hop(self):
+        req = self._request([("x-forwarded-for", "1.2.3.4, 5.6.7.8")])
+        self.assertEqual(client_ip(req), "1.2.3.4")
+
+    def test_client_ip_direct_host(self):
+        self.assertEqual(client_ip(self._request()), "10.0.0.9")
+
+    def test_client_ip_unknown_client(self):
+        self.assertEqual(client_ip(self._request(client=None)), "-")
+
+    def test_read_upload_rejects_oversize(self):
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("content-length", str(config.MAX_UPLOAD + 1))])
+        with self.assertRaises(JobError):
+            asyncio.run(read_upload(req))
+
+    def test_read_upload_rejects_bad_content_length(self):
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("content-length", "abc")])
+        with self.assertRaises(JobError):
+            asyncio.run(read_upload(req))
+
+    def test_read_upload_rejects_missing_content_length(self):
+        # 缺 Content-Length 必须直接拒绝（否则 chunked 无界体绕过 300MB 上限）
+        raw = (b"--x\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n"
+               b"--x--\r\n")
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x")], body=raw)
+        with self.assertRaises(JobError) as cm:
+            asyncio.run(read_upload(req))
+        self.assertIn("Content-Length", str(cm.exception))
+
+    def test_read_upload_drops_empty_name_field(self):
+        # 空 name 的 field part 对齐旧 _parse_multipart 的 elif name: 语义 → 丢弃
+        raw = (b"--x\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nv\r\n"
+               b"--x\r\nContent-Disposition: form-data; name=\"ok\"\r\n\r\nval\r\n"
+               b"--x--\r\n")
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("content-length", str(len(raw)))], body=raw)
+        fields, _files = asyncio.run(read_upload(req))
+        self.assertNotIn("", fields)
+        self.assertEqual(fields["ok"], "val")
 
 
 class SanitizeMsgTests(unittest.TestCase):
     """规则：整条不含中文、且含 3+ 连续英文字母 → 换成状态默认文案；其余保留。"""
 
     def test_chinese_kept(self):
-        self.assertEqual(server.sanitize_msg("error", "发送失败：打印机未响应"), "发送失败：打印机未响应")
+        self.assertEqual(jobs.sanitize_msg("error", "发送失败：打印机未响应"), "发送失败：打印机未响应")
 
     def test_mixed_chinese_english_kept(self):
         # 旧规则（含 3+ 字母就整条换）会把中文错误误伤成「打印机未响应」
-        self.assertEqual(server.sanitize_msg("error", "文件已损坏或不是有效的 PDF"),
+        self.assertEqual(jobs.sanitize_msg("error", "文件已损坏或不是有效的 PDF"),
                          "文件已损坏或不是有效的 PDF")
-        self.assertEqual(server.sanitize_msg("error", "文档转换失败：该文件格式暂不支持或文件已损坏"),
+        self.assertEqual(jobs.sanitize_msg("error", "文档转换失败：该文件格式暂不支持或文件已损坏"),
                          "文档转换失败：该文件格式暂不支持或文件已损坏")
 
     def test_english_replaced_by_status_default(self):
-        self.assertEqual(server.sanitize_msg("error", "convert failed: source file"),
+        self.assertEqual(jobs.sanitize_msg("error", "convert failed: source file"),
                          "发送失败：打印机未响应或未就绪")
-        self.assertEqual(server.sanitize_msg("done", "filter exit 3"), "已发送到打印机")
+        self.assertEqual(jobs.sanitize_msg("done", "filter exit 3"), "已发送到打印机")
 
     def test_empty_uses_default(self):
         # 现状：空消息只映射 done，其余状态落到「处理中…」
-        self.assertEqual(server.sanitize_msg("done", ""), "已发送到打印机")
-        self.assertEqual(server.sanitize_msg("pending", ""), "处理中…")
-        self.assertEqual(server.sanitize_msg("unknown", None), "处理中…")
+        self.assertEqual(jobs.sanitize_msg("done", ""), "已发送到打印机")
+        self.assertEqual(jobs.sanitize_msg("pending", ""), "处理中…")
+        self.assertEqual(jobs.sanitize_msg("unknown", None), "处理中…")
 
 
 class FmtTsTests(unittest.TestCase):
     def test_uses_local_time(self):
         ts = 1700000000
-        self.assertEqual(server.fmt_ts(ts),
+        self.assertEqual(jobs.fmt_ts(ts),
                          time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)))
 
     def test_empty(self):
-        self.assertEqual(server.fmt_ts(0), "")
-        self.assertEqual(server.fmt_ts(None), "")
+        self.assertEqual(jobs.fmt_ts(0), "")
+        self.assertEqual(jobs.fmt_ts(None), "")
 
 
 class ToPdfTests(unittest.TestCase):
@@ -242,8 +335,8 @@ class ToPdfTests(unittest.TestCase):
             with open(src, "wb") as f:
                 f.write(b"PK\x03\x04not-a-real-zip-at-all")
             with contextlib.redirect_stderr(io.StringIO()):   # 静音预期内的 traceback
-                with self.assertRaises(server.JobError) as cm:
-                    server.to_pdf(src, td)
+                with self.assertRaises(JobError) as cm:
+                    conversion.to_pdf(src, td)
             self.assertIn("转换失败", str(cm.exception))
 
     def test_pdf_passthrough_no_conversion(self):
@@ -251,142 +344,114 @@ class ToPdfTests(unittest.TestCase):
             src = os.path.join(td, "a.pdf")
             with open(src, "wb") as f:
                 f.write(b"%PDF-1.4")
-            self.assertEqual(server.to_pdf(src, td), src)
-
-
-class LogMessageTests(unittest.TestCase):
-    def _handler(self, path):
-        h = server.Handler.__new__(server.Handler)
-        h.path = path
-        h.client_address = ("127.0.0.1", 12345)   # super().log_message 要打来源地址
-        return h
-
-    def test_polling_ok_suppressed(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
-            self._handler("/api/state").log_message(
-                '"%s" %s %s', "GET /api/state HTTP/1.1", 200, 512)
-            self._handler("/api/health").log_message(
-                '"%s" %s %s', "GET /api/health HTTP/1.1", 200, 15)
-        self.assertEqual(buf.getvalue(), "")
-
-    def test_polling_error_and_normal_requests_logged(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
-            self._handler("/api/state").log_message(
-                '"%s" %s %s', "GET /api/state HTTP/1.1", 500, 0)
-            self._handler("/api/print").log_message(
-                '"%s" %s %s', "POST /api/print HTTP/1.1", 200, 100)
-        out = buf.getvalue()
-        self.assertIn("500", out)
-        self.assertIn("/api/print", out)
+            self.assertEqual(conversion.to_pdf(src, td), src)
 
 
 class PagesTests(unittest.TestCase):
     def test_parse_valid(self):
-        self.assertEqual(server.parse_pages("1-4"), (1, 4))
-        self.assertEqual(server.parse_pages(" 2 - 3 "), (2, 3))
-        self.assertIsNone(server.parse_pages(""))
-        self.assertIsNone(server.parse_pages(None))
+        self.assertEqual(conversion.parse_pages("1-4"), (1, 4))
+        self.assertEqual(conversion.parse_pages(" 2 - 3 "), (2, 3))
+        self.assertIsNone(conversion.parse_pages(""))
+        self.assertIsNone(conversion.parse_pages(None))
 
     def test_parse_invalid(self):
         for bad in ("abc", "5", "4-2", "0-3", "1-4-9", "-1-3", "1.5-2"):
-            with self.assertRaises(server.JobError, msg=bad):
-                server.parse_pages(bad)
+            with self.assertRaises(JobError, msg=bad):
+                conversion.parse_pages(bad)
 
     def test_resolve_without_pages(self):
-        self.assertIsNone(server.resolve_pages("x.pdf", None, count=10))
+        self.assertIsNone(conversion.resolve_pages("x.pdf", None, count=10))
 
     def test_resolve_clamps_last(self):
-        self.assertEqual(server.resolve_pages("x.pdf", (2, 99), count=5), (2, 5))
-        self.assertEqual(server.resolve_pages("x.pdf", (3, 5), count=5), (3, 5))
+        self.assertEqual(conversion.resolve_pages("x.pdf", (2, 99), count=5), (2, 5))
+        self.assertEqual(conversion.resolve_pages("x.pdf", (3, 5), count=5), (3, 5))
 
     def test_resolve_rejects_out_of_range(self):
-        with self.assertRaises(server.JobError):
-            server.resolve_pages("x.pdf", (6, 8), count=5)
-        with self.assertRaises(server.JobError):
-            server.resolve_pages("x.pdf", (0, 2), count=5)
+        with self.assertRaises(JobError):
+            conversion.resolve_pages("x.pdf", (6, 8), count=5)
+        with self.assertRaises(JobError):
+            conversion.resolve_pages("x.pdf", (0, 2), count=5)
 
     def test_build_preview_page_range(self):
         if not (shutil.which("gs") and shutil.which("pdfinfo")):
             self.skipTest("gs/pdfinfo 不在宿主 PATH（容器里会跑）")
-        with open(server.make_test_pdf(), "rb") as f:      # 2 页文档
+        with open(jobs.make_test_pdf(), "rb") as f:      # 2 页文档
             payload = f.read()
-        info = server.build_preview([("t.pdf", payload)],
-                                    {"paper": "A4", "fit": True, "pages": (2, 5)})
+        info = build_preview([("t.pdf", payload)],
+                             {"paper": "A4", "fit": True, "pages": (2, 5)})
         self.assertEqual(info["pages"], 2)
         self.assertEqual(info["range"], [2, 2])            # 结束页 5 被夹到 2
         self.assertEqual(len(info["images"]), 1)
         self.assertEqual(info["images"][0]["page"], 2)      # 文档页号，不是序号
-        mpath = os.path.join(server.PREVIEW_DIR, info["token"], "meta.json")
+        mpath = os.path.join(PREVIEW_DIR, info["token"], "meta.json")
         with open(mpath, encoding="utf-8") as f:
             meta = json.load(f)
         self.assertEqual(meta["pages"], [2, 2])
         self.assertEqual(meta["paper"], "A4")
         # 起始页超界 → 中文 JobError
-        with self.assertRaises(server.JobError):
-            server.build_preview([("t.pdf", payload)],
-                                 {"paper": "A4", "fit": True, "pages": (3, 4)})
+        with self.assertRaises(JobError):
+            build_preview([("t.pdf", payload)],
+                          {"paper": "A4", "fit": True, "pages": (3, 4)})
 
 
 class CopiesTests(unittest.TestCase):
     def test_parse_valid(self):
-        self.assertEqual(server.parse_copies(None), 1)
-        self.assertEqual(server.parse_copies(""), 1)
-        self.assertEqual(server.parse_copies(" 5 "), 5)
-        self.assertEqual(server.parse_copies("99"), 99)
+        self.assertEqual(conversion.parse_copies(None), 1)
+        self.assertEqual(conversion.parse_copies(""), 1)
+        self.assertEqual(conversion.parse_copies(" 5 "), 5)
+        self.assertEqual(conversion.parse_copies("99"), 99)
 
     def test_parse_invalid(self):
         for bad in ("abc", "0", "100", "-2", "1.5", "两份"):
-            with self.assertRaises(server.JobError, msg=bad):
-                server.parse_copies(bad)
+            with self.assertRaises(JobError, msg=bad):
+                conversion.parse_copies(bad)
 
 
 class CleanupTests(unittest.TestCase):
     def test_cleanup_removes_expired_done_jobs(self):
         old_id, keep_id = "deadbeef", "cafebabe"
-        with server._lock:
-            server._jobs[old_id] = {"id": old_id, "status": "done",
-                                    "created_ts": time.time() - 8 * 86400}
-            server._jobs[keep_id] = {"id": keep_id, "status": "done",
-                                     "created_ts": time.time()}
-        os.makedirs(os.path.join(server.JOBS_DIR, old_id), exist_ok=True)
+        with jobs._lock:
+            jobs._jobs[old_id] = {"id": old_id, "status": "done",
+                                  "created_ts": time.time() - 8 * 86400}
+            jobs._jobs[keep_id] = {"id": keep_id, "status": "done",
+                                   "created_ts": time.time()}
+        os.makedirs(os.path.join(jobs.JOBS_DIR, old_id), exist_ok=True)
         try:
-            server._cleanup()                     # 加锁执行，不与 worker 抢 _jobs
-            with server._lock:
-                self.assertNotIn(old_id, server._jobs)
-                self.assertIn(keep_id, server._jobs)   # 未过期的保留
+            jobs._cleanup()                     # 加锁执行，不与 worker 抢 _jobs
+            with jobs._lock:
+                self.assertNotIn(old_id, jobs._jobs)
+                self.assertIn(keep_id, jobs._jobs)   # 未过期的保留
         finally:
-            with server._lock:
-                server._jobs.pop(keep_id, None)
-                server._jobs.pop(old_id, None)
+            with jobs._lock:
+                jobs._jobs.pop(keep_id, None)
+                jobs._jobs.pop(old_id, None)
 
     def test_cleanup_keeps_active_jobs(self):
         jid = "abcdef01"
-        with server._lock:
-            server._jobs[jid] = {"id": jid, "status": "printing",
-                                 "created_ts": time.time() - 8 * 86400}
+        with jobs._lock:
+            jobs._jobs[jid] = {"id": jid, "status": "printing",
+                               "created_ts": time.time() - 8 * 86400}
         try:
-            server._cleanup()
-            with server._lock:
-                self.assertIn(jid, server._jobs)
+            jobs._cleanup()
+            with jobs._lock:
+                self.assertIn(jid, jobs._jobs)
         finally:
-            with server._lock:
-                server._jobs.pop(jid, None)
+            with jobs._lock:
+                jobs._jobs.pop(jid, None)
 
 
 class SkipUnlessTools(unittest.TestCase):
     def test_make_test_pdf(self):
         if not shutil.which("gs"):
             self.skipTest("gs 不在宿主 PATH（容器里会跑）")
-        out = server.make_test_pdf()
+        out = jobs.make_test_pdf()
         self.assertTrue(os.path.isfile(out))
         self.assertGreater(os.path.getsize(out), 1000)
 
     def test_pdf_page_count_two_pages(self):
         if not (shutil.which("gs") and shutil.which("pdfinfo")):
             self.skipTest("gs/pdfinfo 不在宿主 PATH（容器里会跑）")
-        self.assertEqual(server.pdf_page_count(server.make_test_pdf()), 2)
+        self.assertEqual(conversion.pdf_page_count(jobs.make_test_pdf()), 2)
 
     def test_pdf_page_count_rejects_garbage(self):
         if not shutil.which("pdfinfo"):
@@ -396,7 +461,7 @@ class SkipUnlessTools(unittest.TestCase):
         os.close(fd)
         self.addCleanup(os.unlink, path)
         with self.assertRaises(RuntimeError):
-            server.pdf_page_count(path)
+            conversion.pdf_page_count(path)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,20 @@
+services:
+  print-backend:
+    image: tasklafa-print-backend:latest
+    build: /home/ruanfumin/Documents/dev_project/print_server/taskalfa-print
+    container_name: print-backend
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      PRINTER_IP: 192.168.0.199
+      PRINTER_PORT: "9100"
+    volumes:
+      - /home/ruanfumin/Documents/Docker/tasklafa_print/data:/data:Z
+  print-web:
+    image: tasklafa-print-web:latest
+    build: /home/ruanfumin/Documents/dev_project/print_server/print_vue
+    ports:
+      - "${WEB_PORT:-8088}:80"
+    depends_on:
+      - print-backend
+    restart: unless-stopped

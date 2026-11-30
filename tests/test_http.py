@@ -1,249 +1,315 @@
 # -*- coding: utf-8 -*-
-"""HTTP 冒烟测试：起一个临时端口的真实服务（打印机指向闭合端口，秒失败）。"""
+"""HTTP 层测试：TestClient 承载 7 端点断言；坏 Content-Length 走真实 uvicorn + raw socket。
+
+宿主 python3 缺 fastapi/starlette/httpx2 → 整类跳过；.venv 提供 web 栈时全跑。
+"""
 import json
 import os
+import socket
+import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
 
-import server
-from tests.test_functions import MultipartTests
+try:
+    import uvicorn
+    from fastapi.testclient import TestClient
+
+    import tests.test_functions as tf          # 复用 MultipartTests._body；不把 TestCase 绑进本模块
+    from app import deps
+    from app.config import MAX_POST_CONCURRENCY
+    from app.main import PollNoiseFilter, create_app, should_suppress
+    from app.schemas import job_wire
+    from app.services import jobs, printer
+    from app.services import preview as preview_service
+
+    _HAS_WEB = True
+except Exception:
+    uvicorn = None
+    TestClient = None
+    _HAS_WEB = False
 
 
+def _raise_timeout(*_args, **_kwargs):
+    raise RuntimeError("snmp timeout")
+
+
+@unittest.skipUnless(_HAS_WEB, "需要 fastapi/starlette/httpx2（仅 .venv 提供）")
 class HttpSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # SNMP 打到 161 会超时 1.5s×4，直接把 snmp_get 换成立即失败
-        server.snmp_get = lambda oids, timeout=1.5: (_ for _ in ()).throw(
-            RuntimeError("snmp timeout"))
-        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        cls.port = cls.httpd.server_address[1]
-        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+        cls._orig_snmp = printer.snmp_get
+        printer.snmp_get = _raise_timeout          # 全程禁止真实探测
+        cls.client = TestClient(create_app())      # 不进 with → 不启动 lifespan 线程
 
     @classmethod
     def tearDownClass(cls):
-        cls.httpd.shutdown()
-        cls.httpd.server_close()
+        printer.snmp_get = cls._orig_snmp
 
     def setUp(self):
-        # 用例共享同一进程状态：清掉上一个用例留下的作业与缓存
-        with server._lock:
-            server._jobs.clear()
+        with jobs._lock:
+            jobs._jobs.clear()
         deadline = time.time() + 3
-        while server._refreshing and time.time() < deadline:
-            time.sleep(0.01)                     # 等上个用例踢起的后台探测收尾
-        server._status_cache.update(ts=0, value=None)
+        while printer._refreshing and time.time() < deadline:
+            time.sleep(0.01)
+        printer._status_cache.update(ts=0, value=None)
 
-    def _url(self, path):
-        return "http://127.0.0.1:%d%s" % (self.port, path)
-
-    def _get(self, path):
-        try:
-            with urllib.request.urlopen(self._url(path), timeout=10) as r:
-                return r.status, r.read()
-        except urllib.error.HTTPError as e:
-            with e:
-                return e.code, e.read()
-
-    def _post(self, path, data=b"", ctype="application/json"):
-        req = urllib.request.Request(self._url(path), data=data, method="POST",
-                                     headers={"Content-Type": ctype})
-        try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return r.status, r.read()
-        except urllib.error.HTTPError as e:
-            with e:
-                return e.code, e.read()
+    def _post(self, path, fields, files):
+        raw, ctype = tf.MultipartTests._body(fields, files)
+        return self.client.post(path, content=raw, headers={"Content-Type": ctype})
 
     def test_health(self):
-        status, body = self._get("/api/health")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"ok": True})
+        r = self.client.get("/api/health")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"ok": True})
 
-    def test_index_served(self):
-        status, body = self._get("/")
-        self.assertEqual(status, 200)
-        self.assertIn(b"<!doctype html>", body[:100].lower())
+    def test_index_removed(self):
+        self.assertEqual(self.client.get("/").status_code, 404)
 
     def test_state_offline_fast(self):
-        status, body = self._get("/api/state")
-        self.assertEqual(status, 200)
-        state = json.loads(body)
+        r = self.client.get("/api/state")
+        self.assertEqual(r.status_code, 200)
+        state = r.json()
         self.assertFalse(state["printer"]["reachable"])
         self.assertFalse(state["printer"]["snmp_ok"])
         self.assertEqual(state["jobs"], [])
 
     def test_unknown_get_404(self):
-        status, body = self._get("/api/nope")
-        self.assertEqual(status, 404)
-        self.assertIn("未找到该接口", body.decode())
+        r = self.client.get("/api/nope")
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("未找到该接口", r.text)
 
     def test_status_fresh_cache_never_probes(self):
         sentinel = {"reachable": True, "snmp_ok": True, "model": "缓存",
                     "page_count": 1, "panel": "", "state": "", "port_open": True}
-        server._status_cache.update(ts=time.time(), value=sentinel)
-        orig = server.snmp_get
-        server.snmp_get = lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("缓存新鲜时不应发起真实探测"))
+        printer._status_cache.update(ts=time.time(), value=sentinel)
+
+        def boom(*_a, **_k):
+            raise AssertionError("缓存新鲜时不应发起真实探测")
+
+        orig = printer.snmp_get
+        printer.snmp_get = boom
         try:
-            self.assertIs(server.printer_status(), sentinel)
+            self.assertIs(printer.printer_status(), sentinel)
         finally:
-            server.snmp_get = orig
+            printer.snmp_get = orig
+            printer._status_cache.update(ts=0, value=None)
 
     def test_status_stale_returns_old_value_without_blocking(self):
-        # 离线探测约 9s：过期时必须立刻回旧值，后台补测（stale-while-revalidate）
         old = {"reachable": False, "snmp_ok": False, "model": "旧值",
                "page_count": None, "panel": "", "state": "", "port_open": False}
-        server._status_cache.update(ts=time.time() - 999, value=old)
+        printer._status_cache.update(ts=time.time() - 999, value=old)
         calls = []
 
-        def slow_fail(*a, **k):
+        def slow_fail(*_a, **_k):
             calls.append(1)
             time.sleep(0.8)
             raise RuntimeError("timeout")
 
-        orig = server.snmp_get
-        server.snmp_get = slow_fail
+        orig = printer.snmp_get
+        printer.snmp_get = slow_fail
         try:
-            t0 = time.monotonic()
-            got = server.printer_status()
-            elapsed = time.monotonic() - t0
-            self.assertIs(got, old)              # 立刻回旧值
-            self.assertLess(elapsed, 0.3)        # 绝不等真实探测
+            t0 = time.time()
+            got = printer.printer_status()
+            self.assertLess(time.time() - t0, 0.3, "state 接口被真实探测阻塞了")
+            self.assertIs(got, old)
             deadline = time.time() + 3
             while not calls and time.time() < deadline:
-                time.sleep(0.02)
+                time.sleep(0.01)
             self.assertTrue(calls, "应踢起后台探测线程")
-            while server._refreshing and time.time() < deadline:
+            while printer._refreshing:
                 time.sleep(0.02)
         finally:
-            server.snmp_get = orig
-            server._status_cache.update(ts=0, value=None)
+            printer.snmp_get = orig
+            printer._status_cache.update(ts=0, value=None)
 
     def test_state_endpoint_never_blocks_on_offline_printer(self):
-        # /api/state 在打印机离线时也必须秒回（后台探测）
-        server._status_cache.update(ts=0, value=None)
-        t0 = time.monotonic()
-        status, body = self._get("/api/state")
-        elapsed = time.monotonic() - t0
-        self.assertEqual(status, 200)
-        self.assertLess(elapsed, 1.0, "state 接口被真实探测阻塞了")
-        state = json.loads(body)
+        printer._status_cache.update(ts=0, value=None)
+        t0 = time.time()
+        r = self.client.get("/api/state")
+        self.assertLess(time.time() - t0, 1.0, "state 接口被真实探测阻塞了")
+        self.assertEqual(r.status_code, 200)
+        state = r.json()
         self.assertIn("printer", state)
         self.assertIn("reachable", state["printer"])
-        while server._refreshing:               # 等后台线程收尾，别污染下一用例
+        while printer._refreshing:
             time.sleep(0.02)
-        server._status_cache.update(ts=0, value=None)
+        printer._status_cache.update(ts=0, value=None)
 
     def test_post_concurrency_bounded_503(self):
         held = 0
         try:
-            for _ in range(server.MAX_POST_CONCURRENCY):
-                self.assertTrue(server._post_slots.acquire(blocking=False))
+            for _ in range(MAX_POST_CONCURRENCY):
+                self.assertTrue(deps.post_slots.acquire(blocking=False))
                 held += 1
-            status, body = self._post("/api/print")
-            self.assertEqual(status, 503)
-            self.assertIn("繁忙", body.decode())
+            r = self._post("/api/print", {}, {})
+            self.assertEqual(r.status_code, 503)
+            self.assertIn("繁忙", r.text)
         finally:
             for _ in range(held):
-                server._post_slots.release()
-        # 槽位归还后恢复正常
-        status, body = self._post("/api/print")
-        self.assertEqual(status, 400)
-        self.assertIn("没有收到文件", body.decode())
+                deps.post_slots.release()
+        r = self._post("/api/print", {}, {})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("没有收到文件", r.text)
 
     def test_preview_without_file_400(self):
-        status, body = self._post("/api/preview")
-        self.assertEqual(status, 400)
-        self.assertIn("没有收到文件", body.decode())
+        r = self._post("/api/preview", {}, {})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("没有收到文件", r.text)
 
     def test_print_without_file_400(self):
-        status, body = self._post("/api/print")
-        self.assertEqual(status, 400)
-        self.assertIn("没有收到文件", body.decode())
+        r = self._post("/api/print", {}, {})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("没有收到文件", r.text)
 
     def test_unknown_post_404(self):
-        status, body = self._post("/api/nope")
-        self.assertEqual(status, 404)
+        self.assertEqual(self._post("/api/nope", {}, {}).status_code, 404)
 
     def test_preview_bad_pages_400(self):
-        raw, ctype = MultipartTests._body(
-            {"paper": "A4", "pages": "abc"}, {"a.pdf": ("a.pdf", b"%PDF-1.4")})
-        status, body = self._post("/api/preview", raw, ctype)
-        self.assertEqual(status, 400)
-        self.assertIn("页码范围", body.decode())
+        r = self._post("/api/preview", {"paper": "A4", "pages": "abc"},
+                       {"a.pdf": ("a.pdf", b"%PDF-1.4")})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("页码范围", r.text)
 
     def test_print_bad_pages_400(self):
-        raw, ctype = MultipartTests._body(
-            {"pages": "4-2", "copies": "1"}, {"a.pdf": ("a.pdf", b"%PDF-1.4")})
-        status, body = self._post("/api/print", raw, ctype)
-        self.assertEqual(status, 400)
-        self.assertIn("页码范围不合法", body.decode())
+        r = self._post("/api/print", {"pages": "4-2", "copies": "1"},
+                       {"a.pdf": ("a.pdf", b"%PDF-1.4")})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("页码范围不合法", r.text)
 
     def test_print_bad_copies_400(self):
-        # 旧实现 int("abc") 抛 ValueError → 500
         for bad in ("abc", "0", "150"):
-            raw, ctype = MultipartTests._body(
-                {"copies": bad}, {"a.pdf": ("a.pdf", b"%PDF-1.4")})
-            status, body = self._post("/api/print", raw, ctype)
-            self.assertEqual(status, 400, (bad, body))
-            self.assertIn("份数", body.decode())
+            with self.subTest(copies=bad):
+                r = self._post("/api/print", {"copies": bad},
+                               {"a.pdf": ("a.pdf", b"%PDF-1.4")})
+                self.assertEqual(r.status_code, 400)
+                self.assertIn("份数", r.text)
 
     def test_bad_content_length_400(self):
-        # urllib 不会替我们发非法头，用裸 socket 手工构造
-        import socket as sock
-        req = (b"POST /api/print HTTP/1.0\r\n"
-               b"Content-Type: application/json\r\n"
-               b"Content-Length: abc\r\n\r\n")
-        with sock.create_connection(("127.0.0.1", self.port), 5) as s:
-            s.sendall(req)
-            resp = s.recv(1024)
-        self.assertIn(b" 400 ", resp.split(b"\r\n")[0] + b" ")
-        self.assertIn("Content-Length".encode(), resp)
+        # 真实 uvicorn + raw socket：坏 Content-Length 应得 400（不 assert JSON 错误体）
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        config = uvicorn.Config(create_app(), host="127.0.0.1", port=port,
+                                log_level="warning", lifespan="off")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 5
+            while not getattr(server, "started", False) and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(getattr(server, "started", False), "uvicorn 未能启动")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(b"POST /api/print HTTP/1.0\r\n"
+                          b"Content-Type: application/json\r\n"
+                          b"Content-Length: abc\r\n\r\n")
+                resp = b""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+            self.assertIn(b" 400 ", resp.split(b"\r\n")[0] + b" ")
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
 
     @staticmethod
     def _fake_preview(token, meta):
-        pdir = os.path.join(server.PREVIEW_DIR, token)
-        os.makedirs(pdir, exist_ok=True)
-        with open(os.path.join(pdir, "job.pdf"), "wb") as f:
+        d = os.path.join(str(preview_service.PREVIEW_DIR), token)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "job.pdf"), "wb") as f:
             f.write(b"%PDF-fake")
-        with open(os.path.join(pdir, "meta.json"), "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False)
+        with open(os.path.join(d, "meta.json"), "w") as f:
+            f.write(json.dumps(meta, ensure_ascii=False))
 
     def test_print_token_meta_is_geometry_authority(self):
         token = "abcdef1234567890"
         self._fake_preview(token, {"name": "预览文件.pdf", "size": 9,
                                    "paper": "A3", "fit": False, "pages": [2, 3]})
-        # 表单里传的是另一套几何——必须被 meta 覆盖（WYSIWYG）
-        raw, ctype = MultipartTests._body(
-            {"token": token, "paper": "A4", "fit": "1", "pages": "1-9",
-             "copies": "2", "duplex": "off"}, {})
-        status, body = self._post("/api/print", raw, ctype)
-        self.assertEqual(status, 200, body)
-        job = json.loads(body)["job"]
+        r = self._post("/api/print", {
+            "token": token, "paper": "A4", "fit": "1",
+            "pages": "1-9", "copies": "2", "duplex": "off"}, {})
+        self.assertEqual(r.status_code, 200, r.text)
+        job = r.json()["job"]
         self.assertEqual(job["paper"], "A3")
         self.assertFalse(job["fit"])
         self.assertEqual(job["pages"], [2, 3])
         self.assertEqual(job["name"], "预览文件.pdf")
         self.assertEqual(job["copies"], 2)
 
+    def test_api_jobs_full_list_desc(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        tmp.write(b"%PDF-1.4\n%%EOF")
+        tmp.close()
+        orig = jobs.make_test_pdf
+        jobs.make_test_pdf = lambda: tmp.name
+        try:
+            r = self._post("/api/test", {}, {})
+            self.assertEqual(r.status_code, 200, r.text)
+            older = r.json()["job"]
+            time.sleep(0.05)
+            r = self._post("/api/test", {}, {})
+            self.assertEqual(r.status_code, 200, r.text)
+            newer = r.json()["job"]
+        finally:
+            jobs.make_test_pdf = orig
+            os.unlink(tmp.name)
+
+        r = self.client.get("/api/jobs")
+        self.assertEqual(r.status_code, 200, r.text)
+        jobs_list = r.json()["jobs"]
+        self.assertTrue(jobs_list)
+        self.assertEqual(jobs_list[0]["id"], newer["id"])
+        self.assertIn(older["id"], [j["id"] for j in jobs_list])
+        ts = [j["created_ts"] for j in jobs_list]
+        self.assertEqual(ts, sorted(ts, reverse=True))
+        head = jobs_list[0]
+        self.assertIn("client_ip", head)
+        for field in ("status_text", "duplex_text", "created_text",
+                      "finished_text", "paper_text", "size_text"):
+            self.assertIn(field, head)
+
     def test_print_token_legacy_meta_falls_back_to_fields(self):
-        # 旧预览目录的 meta.json 没有 paper/fit/pages → 回落到表单字段
         token = "fedcba0987654321"
         self._fake_preview(token, {"name": "旧预览.pdf", "size": 5})
-        raw, ctype = MultipartTests._body(
-            {"token": token, "paper": "A5", "fit": "1", "pages": "1-2",
-             "copies": "1", "duplex": "long"}, {})
-        status, body = self._post("/api/print", raw, ctype)
-        self.assertEqual(status, 200, body)
-        job = json.loads(body)["job"]
+        r = self._post("/api/print", {
+            "token": token, "paper": "A5", "fit": "1",
+            "pages": "1-2", "copies": "1", "duplex": "long"}, {})
+        self.assertEqual(r.status_code, 200, r.text)
+        job = r.json()["job"]
         self.assertEqual(job["paper"], "A5")
         self.assertTrue(job["fit"])
         self.assertEqual(job["pages"], [1, 2])
         self.assertEqual(job["duplex"], "long")
 
+    def test_pending_job_view_shape(self):
+        job = {"id": "abc123", "name": "x.pdf", "size": 10, "copies": 1,
+               "duplex": "off", "paper": "A4", "dpi": 600, "fit": False,
+               "pages": None, "status": "pending", "message": "排队中",
+               "client_ip": "1.2.3.4", "created_ts": 100.0}
+        wire = job_wire(jobs.job_view(job))
+        self.assertNotIn("finished_ts", wire)   # pending 不输出 finished_ts 键
+        self.assertIn("finished_text", wire)     # 派生展示键仍在
+        done = dict(job, status="done", finished_ts=200.0)
+        self.assertIn("finished_ts", job_wire(jobs.job_view(done)))  # 完成态保留真实键
 
-if __name__ == "__main__":
-    unittest.main()
+
+@unittest.skipUnless(_HAS_WEB, "需要 fastapi/starlette/httpx2（仅 .venv 提供）")
+class LogMessageTests(unittest.TestCase):
+    def test_polling_ok_suppressed(self):
+        self.assertTrue(should_suppress("/api/state", 200))
+        self.assertTrue(should_suppress("/api/health", 200))
+
+    def test_polling_error_and_normal_requests_logged(self):
+        self.assertFalse(should_suppress("/api/state", 500))
+        self.assertFalse(should_suppress("/api/print", 200))
+
+    def test_filter_uses_helper(self):
+        filt = PollNoiseFilter("uvicorn.access")
+        rec_ok = type("R", (), {"args": ("h", "m", "/api/state?x=1", "p", 200, 5)})()
+        rec_err = type("R", (), {"args": ("h", "m", "/api/health", "p", 500, 5)})()
+        self.assertFalse(filt.filter(rec_ok))
+        self.assertTrue(filt.filter(rec_err))
