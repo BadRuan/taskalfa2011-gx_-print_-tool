@@ -51,8 +51,11 @@ RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https:/
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-# FastAPI + uvicorn（Fedora 仓库无此包，pip 安装）
-RUN pip install --no-cache-dir --break-system-packages fastapi uvicorn[standard] pydantic
+# FastAPI + uvicorn（Fedora 仓库无此包，pip 走清华 TUNA 镜像加速）
+RUN pip install --no-cache-dir --break-system-packages \
+    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --trusted-host pypi.tuna.tsinghua.edu.cn \
+    fastapi uvicorn[standard] pydantic
 
 WORKDIR /app
 

@@ -8,6 +8,7 @@
 ### Fixed
 
 - Dockerfile 适配 FastAPI 重构：安装 `fastapi`/`uvicorn[standard]`/`pydantic`，ENTRYPOINT 改为 `uvicorn app.main:app`（原 `server.py` 已在 v2.0.0 删除但 Dockerfile 未同步）。
+- pip 安装走清华 TUNA 镜像源（`pypi.tuna.tsinghua.edu.cn`），避免直连 PyPI 超时。
 
 ## [v2.0.0] - 2026-11-30
 
