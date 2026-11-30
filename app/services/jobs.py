@@ -47,18 +47,25 @@ def _persist() -> None:
 
 
 def _load() -> None:
+    import logging
+    log = logging.getLogger(__name__)
     path = os.path.join(DATA_DIR, "jobs.json")
     if not os.path.exists(path):
+        log.warning("_load: jobs.json 不存在 (%s)，历史为空", path)
         return
     try:
         with open(path) as f:
-            for job in json.load(f):
-                if job.get("status") in ("pending", "printing"):
-                    job["status"] = "error"
-                    job["message"] = "服务重启，任务已中断"
-                _jobs[job["id"]] = job
-    except Exception:
-        pass
+            records = json.load(f)
+        count = 0
+        for job in records:
+            if job.get("status") in ("pending", "printing"):
+                job["status"] = "error"
+                job["message"] = "服务重启，任务已中断"
+            _jobs[job["id"]] = job
+            count += 1
+        log.info("_load: 从 %s 恢复 %d 条作业记录", path, count)
+    except Exception as e:
+        log.error("_load: 读取 %s 失败: %s", path, e, exc_info=True)
 
 
 def _cleanup() -> None:
