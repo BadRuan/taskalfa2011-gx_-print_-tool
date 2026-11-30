@@ -13,11 +13,6 @@ from app.config import DATA_DIR, KEEP_DAYS
 from app.errors import JobError
 from app.services import conversion, sending
 
-# 混合期桥接：purge_previews 归 Task 3 的 app/services/preview.py，而
-# preview 反过来依赖本模块，此处不能 import preview（会循环）；
-# Task 3/4 收敛为 from app.services.preview import purge_previews。
-from app.server import purge_previews
-
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 os.makedirs(JOBS_DIR, exist_ok=True)
 
@@ -70,6 +65,8 @@ def _cleanup() -> None:
                 _jobs.pop(job["id"], None)
                 shutil.rmtree(os.path.join(JOBS_DIR, job["id"]), ignore_errors=True)
         _persist()
+    # lazy import（裁定①）：preview 顶层依赖 jobs，顶层互 import 会成环，函数级破环。
+    from app.services.preview import purge_previews
     purge_previews()                  # 纯文件系统操作，放锁外
 
 

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """纯函数特征测试（不依赖 gs/pdfinfo/libreoffice，宿主可跑）。"""
+import asyncio
 import contextlib
 import io
 import json
@@ -14,6 +15,15 @@ import server
 from app import config
 from app.errors import JobError
 from app.services import conversion, jobs, printer
+from app.services.preview import PREVIEW_DIR, build_preview
+
+try:
+    from starlette.requests import Request
+except ImportError:   # 环境豁免：宿主装不上 starlette 时 deps 测试整类跳过
+    Request = None
+
+if Request is not None:
+    from app.deps import client_ip, read_upload
 
 
 def _block(tag, body_dwords):
@@ -159,7 +169,10 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(f.read(), b"%PDF-1.4 src")
 
 
+@unittest.skipUnless(Request is not None, "starlette 不在宿主环境（只读文件系统装不上，容器里会跑）")
 class MultipartTests(unittest.TestCase):
+    """multipart 提取语义：任意带 filename 的 part 算文件、中文文件名不损坏、表单值 .strip()。"""
+
     @staticmethod
     def _body(fields, files, boundary="b0undary42"):
         chunks = []
@@ -175,25 +188,79 @@ class MultipartTests(unittest.TestCase):
         chunks.append(("--%s--\r\n" % boundary).encode())
         return b"".join(chunks), "multipart/form-data; boundary=%s" % boundary
 
-    def _parse(self, fields, files):
+    @staticmethod
+    def _request(raw, ctype):
+        """构造 starlette Request：scope + receive 喂 raw multipart bytes。"""
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/print",
+            "headers": [(b"content-type", ctype.encode()),
+                        (b"content-length", str(len(raw)).encode())],
+            "client": ("127.0.0.1", 12345),
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        return Request(scope, receive)
+
+    def _read(self, fields, files):
         raw, ctype = self._body(fields, files)
-        h = server.Handler.__new__(server.Handler)
-        h.headers = {"Content-Type": ctype}
-        return h._parse_multipart(raw)
+        return asyncio.run(read_upload(self._request(raw, ctype)))
 
     def test_parse_fields_and_files(self):
-        fields, files = self._parse(
-            {"paper": "A4", "pages": "1-4", "copies": "2"},
-            {"doc.pdf": ("doc.pdf", b"%PDF-payload")})
-        self.assertEqual(fields["paper"], "A4")
-        self.assertEqual(fields["pages"], "1-4")
-        self.assertEqual(fields["copies"], "2")
-        self.assertEqual(files, [("doc.pdf", b"%PDF-payload")])
+        fields, files = self._read({"field": "  v  "},
+                                  {"a.pdf": ("first.pdf", b"%PDF-1"),
+                                   "files": ("second.pdf", b"%PDF-2")})
+        self.assertEqual(fields["field"], "v")
+        self.assertEqual(files, [("first.pdf", b"%PDF-1"),
+                                 ("second.pdf", b"%PDF-2")])
 
     def test_parse_chinese_filename(self):
-        fields, files = self._parse({}, {"报表.pdf": ("报表.pdf", b"xyz")})
-        self.assertEqual(files[0][0], "报表.pdf")
+        fields, files = self._read({}, {"报表.pdf": ("中文 名称.pdf", b"xyz")})
+        self.assertEqual(files[0][0], "中文 名称.pdf")
         self.assertEqual(fields, {})
+
+
+@unittest.skipUnless(Request is not None, "starlette 不在宿主环境（只读文件系统装不上，容器里会跑）")
+class DepsTests(unittest.TestCase):
+    """deps 共享 HTTP 依赖：来源 IP 解析与上传预检。"""
+
+    @staticmethod
+    def _request(headers=(), client=("10.0.0.9", 5000)):
+        scope = {"type": "http", "headers": [(k.encode(), v.encode()) for k, v in headers]}
+        if client is not None:
+            scope["client"] = client
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        return Request(scope, receive)
+
+    def test_client_ip_xff_first_hop(self):
+        req = self._request([("x-forwarded-for", "1.2.3.4, 5.6.7.8")])
+        self.assertEqual(client_ip(req), "1.2.3.4")
+
+    def test_client_ip_direct_host(self):
+        self.assertEqual(client_ip(self._request()), "10.0.0.9")
+
+    def test_client_ip_unknown_client(self):
+        self.assertEqual(client_ip(self._request(client=None)), "-")
+
+    def test_read_upload_rejects_oversize(self):
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("content-length", str(config.MAX_UPLOAD + 1))])
+        with self.assertRaises(JobError):
+            asyncio.run(read_upload(req))
+
+    def test_read_upload_rejects_bad_content_length(self):
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("content-length", "abc")])
+        with self.assertRaises(JobError):
+            asyncio.run(read_upload(req))
 
 
 class SanitizeMsgTests(unittest.TestCase):
@@ -313,23 +380,23 @@ class PagesTests(unittest.TestCase):
     def test_build_preview_page_range(self):
         if not (shutil.which("gs") and shutil.which("pdfinfo")):
             self.skipTest("gs/pdfinfo 不在宿主 PATH（容器里会跑）")
-        with open(server.make_test_pdf(), "rb") as f:      # 2 页文档
+        with open(jobs.make_test_pdf(), "rb") as f:      # 2 页文档
             payload = f.read()
-        info = server.build_preview([("t.pdf", payload)],
-                                    {"paper": "A4", "fit": True, "pages": (2, 5)})
+        info = build_preview([("t.pdf", payload)],
+                             {"paper": "A4", "fit": True, "pages": (2, 5)})
         self.assertEqual(info["pages"], 2)
         self.assertEqual(info["range"], [2, 2])            # 结束页 5 被夹到 2
         self.assertEqual(len(info["images"]), 1)
         self.assertEqual(info["images"][0]["page"], 2)      # 文档页号，不是序号
-        mpath = os.path.join(server.PREVIEW_DIR, info["token"], "meta.json")
+        mpath = os.path.join(PREVIEW_DIR, info["token"], "meta.json")
         with open(mpath, encoding="utf-8") as f:
             meta = json.load(f)
         self.assertEqual(meta["pages"], [2, 2])
         self.assertEqual(meta["paper"], "A4")
         # 起始页超界 → 中文 JobError
-        with self.assertRaises(server.JobError):
-            server.build_preview([("t.pdf", payload)],
-                                 {"paper": "A4", "fit": True, "pages": (3, 4)})
+        with self.assertRaises(JobError):
+            build_preview([("t.pdf", payload)],
+                          {"paper": "A4", "fit": True, "pages": (3, 4)})
 
 
 class CopiesTests(unittest.TestCase):

@@ -1,0 +1,47 @@
+# -*- coding: utf-8 -*-
+"""跨路由共享的 HTTP 依赖（FastAPI 依赖注入风格）：来源 IP、POST 并发信号量、multipart 提取。"""
+import threading
+
+from starlette.requests import Request
+
+from app.config import MAX_POST_CONCURRENCY, MAX_UPLOAD
+from app.errors import JobError
+
+# POST 并发上限：单个上传最多吃 300MB 内存 + 一次转换，ThreadingHTTPServer
+# 默认无界接客，几个大文件同时传就可能把宿主内存打爆 → 超限直接 503。
+# 信号量语义保留：非阻塞 acquire 失败 → 503，finally 里 release（占用逻辑在路由层）。
+post_slots: threading.BoundedSemaphore = threading.BoundedSemaphore(MAX_POST_CONCURRENCY)
+
+
+def client_ip(request: Request) -> str:
+    """取请求来源 IP：X-Forwarded-For 首跳优先，无则直连地址，拿不到返回 "-"。"""
+    fwd = request.headers.get("X-Forwarded-For")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "-"
+
+
+async def read_upload(request: Request) -> tuple[dict[str, str], list[tuple[str, bytes]]]:
+    """解析 multipart 上传：字段值 .strip()，任意带 filename 的 part 算文件（文件名原文）。"""
+    try:
+        length = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        length = -1          # Content-Length 不是数字（如 "abc"）
+    if length < 0:
+        raise JobError("请求头 Content-Length 不合法")
+    if length > MAX_UPLOAD:
+        raise JobError("文件超过 300 MB 上限")
+    form = await request.form()
+    fields: dict[str, str] = {}
+    files: list[tuple[str, bytes]] = []
+    for name, value in form.multi_items():
+        filename = getattr(value, "filename", None)
+        if filename:
+            files.append((filename, await value.read()))
+            await value.close()          # UploadFile 自带 SpooledTemporaryFile，读完即关
+        elif isinstance(value, str):
+            fields[name] = value.strip()
+        else:
+            fields[name] = (await value.read()).decode("utf-8", "replace").strip()
+            await value.close()
+    return fields, files
