@@ -18,7 +18,13 @@ FROM quay.io/fedora/fedora:latest
 ENV LANG=C.UTF-8 \
     PYTHONUNBUFFERED=1 \
     DATA_DIR=/data \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    http_proxy="" \
+    https_proxy="" \
+    no_proxy="" \
+    HTTP_PROXY="" \
+    HTTPS_PROXY="" \
+    NO_PROXY=""
 
 # 打印链路依赖：
 #   python3 + Pillow      服务与图像/PDF 处理
