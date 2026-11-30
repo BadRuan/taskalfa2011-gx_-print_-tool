@@ -3,6 +3,12 @@
 本文件记录 **后端（taskalfa-print）** 的变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 面向使用者的网页端更新日志见前端 `print_vue/src/data/changelog.ts`（内容同源）。
 
+## [v2.0.1] - 2026-11-30
+
+### Fixed
+
+- Dockerfile 适配 FastAPI 重构：安装 `fastapi`/`uvicorn[standard]`/`pydantic`，ENTRYPOINT 改为 `uvicorn app.main:app`（原 `server.py` 已在 v2.0.0 删除但 Dockerfile 未同步）。
+
 ## [v2.0.0] - 2026-11-30
 
 ### Removed（破坏性变更）
