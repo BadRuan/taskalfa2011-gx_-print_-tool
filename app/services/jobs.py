@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
-"""作业持久化/队列/生命周期与线级视图（从 app/server.py 平移）。"""
+"""作业持久化/队列/生命周期与线级视图（从 app/server.py 平移）。
+
+存储层已迁移到 SQLite（app.services.db），内存 _jobs dict 仅作运行时缓存。
+"""
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,7 +16,9 @@ from typing import Any
 
 from app.config import DATA_DIR, KEEP_DAYS, PAPERS, RASTER_DPI
 from app.errors import JobError
-from app.services import conversion, sending
+from app.services import conversion, db, sending
+
+log = logging.getLogger(__name__)
 
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 os.makedirs(JOBS_DIR, exist_ok=True)
@@ -21,8 +27,15 @@ _lock = threading.RLock()
 _jobs: dict[str, dict[str, Any]] = {}
 _queue: list[str] = []
 
-# 模块加载时从磁盘恢复持久化的作业记录（重启不丢历史）
-_load()
+# 模块加载时初始化 SQLite 并从 DB 恢复作业记录
+db.init_db()
+for _j in db.load_all_jobs():
+    if _j.get("status") in ("pending", "printing"):
+        _j["status"] = "error"
+        _j["message"] = "服务重启，任务已中断"
+        db.update_job(_j["id"], status="error", message=_j["message"])
+    _jobs[_j["id"]] = _j
+log.info("jobs: 从 SQLite 恢复 %d 条作业记录", len(_jobs))
 
 
 def fmt_ts(ts: float | None) -> str:
@@ -36,46 +49,20 @@ def fmt_ts(ts: float | None) -> str:
 
 
 # ---------------------------------------------------------------- jobs
-def _persist() -> None:
+def _save(job: dict[str, Any]) -> None:
+    """写入单条作业到 SQLite（替代原 _persist 全量 JSON dump）。"""
     try:
-        tmp = os.path.join(DATA_DIR, "jobs.json.tmp")
-        with open(tmp, "w") as f:
-            json.dump(list(_jobs.values()), f, ensure_ascii=False)
-        os.replace(tmp, os.path.join(DATA_DIR, "jobs.json"))
-    except Exception:
-        pass
-
-
-def _load() -> None:
-    import logging
-    log = logging.getLogger(__name__)
-    path = os.path.join(DATA_DIR, "jobs.json")
-    if not os.path.exists(path):
-        log.warning("_load: jobs.json 不存在 (%s)，历史为空", path)
-        return
-    try:
-        with open(path) as f:
-            records = json.load(f)
-        count = 0
-        for job in records:
-            if job.get("status") in ("pending", "printing"):
-                job["status"] = "error"
-                job["message"] = "服务重启，任务已中断"
-            _jobs[job["id"]] = job
-            count += 1
-        log.info("_load: 从 %s 恢复 %d 条作业记录", path, count)
+        db.save_job(job)
     except Exception as e:
-        log.error("_load: 读取 %s 失败: %s", path, e, exc_info=True)
+        log.error("_save: SQLite 写入失败 (id=%s): %s", job.get("id"), e, exc_info=True)
 
 
 def _cleanup() -> None:
-    with _lock:                       # _jobs 有并发读写（worker/HTTP 线程）
-        now = time.time()
-        for job in list(_jobs.values()):
-            if job.get("status") in ("done", "error") and now - job.get("created_ts", now) > KEEP_DAYS * 86400:
-                _jobs.pop(job["id"], None)
-                shutil.rmtree(os.path.join(JOBS_DIR, job["id"]), ignore_errors=True)
-        _persist()
+    with _lock:
+        expired_ids = db.delete_expired(KEEP_DAYS)
+        for jid in expired_ids:
+            _jobs.pop(jid, None)
+            shutil.rmtree(os.path.join(JOBS_DIR, jid), ignore_errors=True)
     # lazy import（裁定①）：preview 顶层依赖 jobs，顶层互 import 会成环，函数级破环。
     from app.services.preview import purge_previews
     purge_previews()                  # 纯文件系统操作，放锁外
@@ -96,7 +83,7 @@ def _update(job_id: str, **kw: Any) -> None:
         job = _jobs.get(job_id)
         if job:
             job.update(kw)
-            _persist()
+            _save(job)
 
 
 def _worker() -> None:
@@ -186,7 +173,7 @@ def _push_job(job: dict) -> dict:
     with _lock:
         _jobs[job["id"]] = job
         _queue.append(job["id"])
-        _persist()
+        _save(job)
     return job
 
 

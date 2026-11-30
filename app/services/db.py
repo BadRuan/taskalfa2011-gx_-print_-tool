@@ -1,0 +1,222 @@
+# -*- coding: utf-8 -*-
+"""SQLite 作业持久化层。
+
+替代原 jobs.json 文件存储，使用 stdlib sqlite3（零新依赖）。
+首次启动时自动从 jobs.json 导入历史数据（一次性迁移），之后仅读写 SQLite。
+"""
+import json
+import logging
+import os
+import sqlite3
+import time
+from typing import Any
+
+from app.config import DATA_DIR, KEEP_DAYS
+
+log = logging.getLogger(__name__)
+
+DB_PATH = os.path.join(DATA_DIR, "jobs.db")
+
+_SCHEMA = """\
+CREATE TABLE IF NOT EXISTS jobs (
+    id          TEXT PRIMARY KEY,
+    name        TEXT,
+    size        INTEGER DEFAULT 0,
+    copies      INTEGER DEFAULT 1,
+    duplex      TEXT    DEFAULT 'off',
+    paper       TEXT    DEFAULT 'A4',
+    dpi         INTEGER DEFAULT 600,
+    fit         INTEGER DEFAULT 0,
+    rotate      INTEGER DEFAULT 0,
+    pages       TEXT,
+    status      TEXT    DEFAULT 'pending',
+    message     TEXT,
+    client_ip   TEXT,
+    created_ts  REAL,
+    finished_ts REAL,
+    kpsl_size   INTEGER,
+    file        TEXT,
+    files       TEXT
+);
+"""
+
+# job dict ↔ DB row 字段映射（顺序与 _SCHEMA 一致）
+_FIELDS = (
+    "id", "name", "size", "copies", "duplex", "paper", "dpi",
+    "fit", "rotate", "pages", "status", "message", "client_ip",
+    "created_ts", "finished_ts", "kpsl_size", "file", "files",
+)
+
+
+def _conn() -> sqlite3.Connection:
+    """返回一个启用 WAL + foreign_keys 的连接。"""
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """DB row → job dict；pages/files 从 JSON 反序列化，fit 转 bool。"""
+    d = dict(row)
+    # pages: "[start,end]" | null → list | None
+    raw_pages = d.get("pages")
+    if raw_pages:
+        try:
+            d["pages"] = json.loads(raw_pages)
+        except (json.JSONDecodeError, TypeError):
+            d["pages"] = None
+    else:
+        d["pages"] = None
+    # files: '["a.pdf"]' | null → list
+    raw_files = d.get("files")
+    if raw_files:
+        try:
+            d["files"] = json.loads(raw_files)
+        except (json.JSONDecodeError, TypeError):
+            d["files"] = []
+    else:
+        d["files"] = []
+    # fit: 0/1 → bool
+    d["fit"] = bool(d.get("fit"))
+    return d
+
+
+def _dict_to_values(job: dict[str, Any]) -> tuple:
+    """job dict → INSERT/REPLACE 值元组。"""
+    pages = job.get("pages")
+    files = job.get("files")
+    return (
+        job.get("id"),
+        job.get("name"),
+        job.get("size", 0),
+        job.get("copies", 1),
+        job.get("duplex", "off"),
+        job.get("paper", "A4"),
+        job.get("dpi", 600),
+        int(bool(job.get("fit"))),
+        job.get("rotate", 0),
+        json.dumps(pages) if pages is not None else None,
+        job.get("status", "pending"),
+        job.get("message"),
+        job.get("client_ip"),
+        job.get("created_ts"),
+        job.get("finished_ts"),
+        job.get("kpsl_size"),
+        job.get("file"),
+        json.dumps(files) if files is not None else None,
+    )
+
+
+def init_db() -> None:
+    """建表 + 首次启动时从 jobs.json 导入（一次性迁移）。"""
+    conn = _conn()
+    try:
+        conn.executescript(_SCHEMA)
+        conn.commit()
+        # 检查是否已有数据
+        count = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        if count == 0:
+            _migrate_json(conn)
+    finally:
+        conn.close()
+    log.info("init_db: SQLite 就绪 (%s)", DB_PATH)
+
+
+def _migrate_json(conn: sqlite3.Connection) -> None:
+    """从 jobs.json 导入历史作业到 SQLite（仅首次、表为空时执行）。"""
+    json_path = os.path.join(DATA_DIR, "jobs.json")
+    if not os.path.exists(json_path):
+        log.warning("_migrate_json: jobs.json 不存在，跳过迁移")
+        return
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            records = json.load(f)
+        migrated = 0
+        for job in records:
+            # 重启时中断的任务标记为 error
+            if job.get("status") in ("pending", "printing"):
+                job["status"] = "error"
+                job["message"] = "服务重启，任务已中断"
+            placeholders = ", ".join(["?"] * len(_FIELDS))
+            conn.execute(
+                f"INSERT OR REPLACE INTO jobs ({', '.join(_FIELDS)}) VALUES ({placeholders})",
+                _dict_to_values(job),
+            )
+            migrated += 1
+        conn.commit()
+        log.info("_migrate_json: 从 %s 导入 %d 条记录", json_path, migrated)
+    except Exception as e:
+        log.error("_migrate_json: 导入失败: %s", e, exc_info=True)
+
+
+def save_job(job: dict[str, Any]) -> None:
+    """INSERT OR REPLACE 一条作业记录。"""
+    conn = _conn()
+    try:
+        placeholders = ", ".join(["?"] * len(_FIELDS))
+        conn.execute(
+            f"INSERT OR REPLACE INTO jobs ({', '.join(_FIELDS)}) VALUES ({placeholders})",
+            _dict_to_values(job),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_job(job_id: str, **fields: Any) -> None:
+    """UPDATE 指定作业的若干字段。"""
+    if not fields:
+        return
+    # 序列化特殊字段
+    if "pages" in fields:
+        p = fields["pages"]
+        fields["pages"] = json.dumps(p) if p is not None else None
+    if "files" in fields:
+        f = fields["files"]
+        fields["files"] = json.dumps(f) if f is not None else None
+    if "fit" in fields:
+        fields["fit"] = int(bool(fields["fit"]))
+
+    set_clause = ", ".join(f"{k} = ?" for k in fields)
+    values = list(fields.values()) + [job_id]
+    conn = _conn()
+    try:
+        conn.execute(f"UPDATE jobs SET {set_clause} WHERE id = ?", values)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_all_jobs() -> list[dict[str, Any]]:
+    """按创建时间倒序返回全部作业。"""
+    conn = _conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM jobs ORDER BY created_ts DESC"
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def delete_expired(keep_days: int = KEEP_DAYS) -> list[str]:
+    """删除已完成/失败且超过 keep_days 的作业，返回被删 ID 列表。"""
+    cutoff = time.time() - keep_days * 86400
+    conn = _conn()
+    try:
+        rows = conn.execute(
+            "SELECT id FROM jobs WHERE status IN ('done', 'error') AND created_ts < ?",
+            (cutoff,),
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        if ids:
+            conn.execute(
+                "DELETE FROM jobs WHERE status IN ('done', 'error') AND created_ts < ?",
+                (cutoff,),
+            )
+            conn.commit()
+            log.info("delete_expired: 清理 %d 条过期作业", len(ids))
+        return ids
+    finally:
+        conn.close()
