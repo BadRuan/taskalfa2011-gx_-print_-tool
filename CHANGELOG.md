@@ -3,6 +3,14 @@
 本文件记录 **后端（taskalfa-print）** 的变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 面向使用者的网页端更新日志见前端 `print_vue/src/data/changelog.ts`（内容同源）。
 
+## [v2.0.2] - 2026-11-30
+
+### Changed
+
+- 作业存储从 JSON 文件（`jobs.json`）迁移到 SQLite（`jobs.db`），使用 stdlib `sqlite3`，零新依赖。
+- 首次启动自动从 `jobs.json` 导入历史数据（一次性迁移），之后仅读写 SQLite。
+- WAL 模式保障并发安全；内存 `_jobs` dict 仅作运行时缓存。
+
 ## [v2.0.1] - 2026-11-30
 
 ### Fixed
