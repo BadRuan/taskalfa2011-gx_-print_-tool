@@ -11,6 +11,9 @@ import time
 import unittest
 
 import server
+from app import config
+from app.errors import JobError
+from app.services import conversion, printer
 
 
 def _block(tag, body_dwords):
@@ -23,15 +26,15 @@ def _block(tag, body_dwords):
 
 class BerTests(unittest.TestCase):
     def test_ber_len(self):
-        self.assertEqual(server._ber_len(5), b"\x05")
-        self.assertEqual(server._ber_len(0x7F), b"\x7f")
-        self.assertEqual(server._ber_len(0x80), b"\x81\x80")
-        self.assertEqual(server._ber_len(300), b"\x82\x01\x2c")
+        self.assertEqual(printer._ber_len(5), b"\x05")
+        self.assertEqual(printer._ber_len(0x7F), b"\x7f")
+        self.assertEqual(printer._ber_len(0x80), b"\x81\x80")
+        self.assertEqual(printer._ber_len(300), b"\x82\x01\x2c")
 
     def test_ber_int_roundtrip(self):
         for n in (0, 1, 127, 128, 300, 65535, -1):
-            enc = server._ber_int(n)
-            tag, pos, ln = server._ber_parse(enc, 0)
+            enc = printer._ber_int(n)
+            tag, pos, ln = printer._ber_parse(enc, 0)
             self.assertEqual(tag, 0x02)
             val = int.from_bytes(enc[pos:pos + ln], "big", signed=True)
             self.assertEqual(val, n)
@@ -41,17 +44,17 @@ class BerTests(unittest.TestCase):
                     "1.3.6.1.2.1.25.3.2.1.3.1",
                     "1.3.6.1.999.200.128.7",
                     "2.999.1"):
-            enc = server._ber_oid(oid)
+            enc = printer._ber_oid(oid)
             self.assertEqual(enc[0], 0x06)
-            tag, pos, ln = server._ber_parse(enc, 0)
+            tag, pos, ln = printer._ber_parse(enc, 0)
             self.assertEqual(tag, 0x06)
-            self.assertEqual(server._oid_to_str(enc[pos:pos + ln]), oid)
+            self.assertEqual(printer._oid_to_str(enc[pos:pos + ln]), oid)
 
 
 class KpslPatchTests(unittest.TestCase):
     def test_patch_s_field_sets_0x10000(self):
         data = b"LSPK" + _block(b"S", 3) + _block(b"C", 1)
-        out = server.patch_s_field(data)
+        out = conversion.patch_s_field(data)
         # S 块 body 起点 = 4 + 12 = 16，第 3 个双字 = 24..28
         self.assertEqual(struct.unpack("<I", out[24:28])[0], 0x10000)
         # 后面的 C 块不能被动到
@@ -59,28 +62,28 @@ class KpslPatchTests(unittest.TestCase):
 
     def test_patch_s_field_skips_other_blocks(self):
         data = b"LSPK" + _block(b"C", 1) + _block(b"S", 4)
-        out = server.patch_s_field(data, val=0x20000)
+        out = conversion.patch_s_field(data, val=0x20000)
         s_body = 4 + 12 + 4 + 12          # C 块 12+4 dword 之后才是 S 块
         self.assertEqual(struct.unpack("<I", out[s_body + 8:s_body + 12])[0], 0x20000)
 
     def test_patch_s_field_no_s_block_unchanged(self):
         data = b"LSPK" + _block(b"C", 1)
-        self.assertEqual(server.patch_s_field(data), data)
+        self.assertEqual(conversion.patch_s_field(data), data)
 
     def test_patch_duplex_sets_flag(self):
         data = b"LSPK" + _block(b"S", 3) + _block(b"C", 1)
-        out = server.patch_duplex(data, 1)
+        out = conversion.patch_duplex(data, 1)
         # S 块占 4+12+12=28，C 头 28..40，C body 从 40 起，标志位 = body+2
         c_body = 4 + 12 + 12 + 12
         self.assertEqual(out[c_body + 2], 1)
-        out = server.patch_duplex(data, 0)
+        out = conversion.patch_duplex(data, 0)
         self.assertEqual(out[c_body + 2], 0)
 
 
 class RasterHeaderTests(unittest.TestCase):
     @staticmethod
     def _raster(pages, width=600, height=800, bpl=600):
-        hdr = bytearray(server.CUPS_HDR_LEN)
+        hdr = bytearray(conversion.CUPS_HDR_LEN)
         struct.pack_into("<I", hdr, 372, width)
         struct.pack_into("<I", hdr, 376, height)
         struct.pack_into("<I", hdr, 392, bpl)
@@ -96,18 +99,18 @@ class RasterHeaderTests(unittest.TestCase):
 
     def test_patch_two_pages_duplex_tumble(self):
         path = self._tmp(self._raster(2))
-        n = server.patch_raster_header(path, duplex=True, tumble=True)
+        n = conversion.patch_raster_header(path, duplex=True, tumble=True)
         self.assertEqual(n, 2)
         with open(path, "rb") as f:
             data = f.read()
         # 第 1 页头从偏移 4 开始
-        for pos in (4, 4 + server.CUPS_HDR_LEN + 600 * 800):
+        for pos in (4, 4 + conversion.CUPS_HDR_LEN + 600 * 800):
             self.assertEqual(struct.unpack("<I", data[pos + 272:pos + 276])[0], 1)
             self.assertEqual(struct.unpack("<I", data[pos + 368:pos + 372])[0], 1)
 
     def test_patch_single_page_simplex(self):
         path = self._tmp(self._raster(1))
-        n = server.patch_raster_header(path, duplex=False, tumble=False)
+        n = conversion.patch_raster_header(path, duplex=False, tumble=False)
         self.assertEqual(n, 1)
         with open(path, "rb") as f:
             data = f.read()
@@ -117,33 +120,33 @@ class RasterHeaderTests(unittest.TestCase):
     def test_patch_stops_on_invalid_header(self):
         # 第二页 bpl=0 → 只应处理第 1 页
         bad = bytearray(self._raster(2))
-        second = 4 + server.CUPS_HDR_LEN + 600 * 800
+        second = 4 + conversion.CUPS_HDR_LEN + 600 * 800
         struct.pack_into("<I", bad, second + 392, 0)
         path = self._tmp(bytes(bad))
-        self.assertEqual(server.patch_raster_header(path, True, True), 1)
+        self.assertEqual(conversion.patch_raster_header(path, True, True), 1)
 
 
 class HelperTests(unittest.TestCase):
     def test_safe_title(self):
         # 中文被剥掉，只留 ASCII 安全字符
-        self.assertEqual(server._safe_title("季度报表 v2.1_final.pdf"), "v2.1_final.pdf")
-        self.assertEqual(server._safe_title(None), "document")
-        self.assertEqual(server._safe_title("   "), "document")
-        self.assertEqual(len(server._safe_title("x" * 50)), 20)
+        self.assertEqual(conversion._safe_title("季度报表 v2.1_final.pdf"), "v2.1_final.pdf")
+        self.assertEqual(conversion._safe_title(None), "document")
+        self.assertEqual(conversion._safe_title("   "), "document")
+        self.assertEqual(len(conversion._safe_title("x" * 50)), 20)
 
     def test_page_box_known_and_fallback(self):
-        self.assertEqual(server.page_box("A4"), (571, 822))
-        self.assertEqual(server.page_box("A3"), (818, 1171))
+        self.assertEqual(conversion.page_box("A4"), (571, 822))
+        self.assertEqual(conversion.page_box("A3"), (818, 1171))
         # 未知纸张走 PAPERS 兜底（PAPERS 里没有 B5 → 按 A4 尺寸减边距）
-        w, h = server.PAPERS["A4"]
-        self.assertEqual(server.page_box("B5"), (w - 24, h - 20))
+        w, h = config.PAPERS["A4"]
+        self.assertEqual(conversion.page_box("B5"), (w - 24, h - 20))
 
     def test_to_pdf_passthrough(self):
         fd, path = tempfile.mkstemp(suffix=".pdf")
         os.write(fd, b"%PDF-1.4 test")
         os.close(fd)
         self.addCleanup(os.unlink, path)
-        self.assertEqual(server.to_pdf(path, tempfile.gettempdir()), path)
+        self.assertEqual(conversion.to_pdf(path, tempfile.gettempdir()), path)
 
     def test_merge_pdfs_single_copy(self):
         fd, src = tempfile.mkstemp(suffix=".pdf")
@@ -151,7 +154,7 @@ class HelperTests(unittest.TestCase):
         os.close(fd)
         self.addCleanup(os.unlink, src)
         out = os.path.join(tempfile.mkdtemp(), "merged.pdf")
-        server.merge_pdfs([src], out)
+        conversion.merge_pdfs([src], out)
         with open(out, "rb") as f:
             self.assertEqual(f.read(), b"%PDF-1.4 src")
 
@@ -242,8 +245,8 @@ class ToPdfTests(unittest.TestCase):
             with open(src, "wb") as f:
                 f.write(b"PK\x03\x04not-a-real-zip-at-all")
             with contextlib.redirect_stderr(io.StringIO()):   # 静音预期内的 traceback
-                with self.assertRaises(server.JobError) as cm:
-                    server.to_pdf(src, td)
+                with self.assertRaises(JobError) as cm:
+                    conversion.to_pdf(src, td)
             self.assertIn("转换失败", str(cm.exception))
 
     def test_pdf_passthrough_no_conversion(self):
@@ -251,7 +254,7 @@ class ToPdfTests(unittest.TestCase):
             src = os.path.join(td, "a.pdf")
             with open(src, "wb") as f:
                 f.write(b"%PDF-1.4")
-            self.assertEqual(server.to_pdf(src, td), src)
+            self.assertEqual(conversion.to_pdf(src, td), src)
 
 
 class LogMessageTests(unittest.TestCase):
@@ -284,28 +287,28 @@ class LogMessageTests(unittest.TestCase):
 
 class PagesTests(unittest.TestCase):
     def test_parse_valid(self):
-        self.assertEqual(server.parse_pages("1-4"), (1, 4))
-        self.assertEqual(server.parse_pages(" 2 - 3 "), (2, 3))
-        self.assertIsNone(server.parse_pages(""))
-        self.assertIsNone(server.parse_pages(None))
+        self.assertEqual(conversion.parse_pages("1-4"), (1, 4))
+        self.assertEqual(conversion.parse_pages(" 2 - 3 "), (2, 3))
+        self.assertIsNone(conversion.parse_pages(""))
+        self.assertIsNone(conversion.parse_pages(None))
 
     def test_parse_invalid(self):
         for bad in ("abc", "5", "4-2", "0-3", "1-4-9", "-1-3", "1.5-2"):
-            with self.assertRaises(server.JobError, msg=bad):
-                server.parse_pages(bad)
+            with self.assertRaises(JobError, msg=bad):
+                conversion.parse_pages(bad)
 
     def test_resolve_without_pages(self):
-        self.assertIsNone(server.resolve_pages("x.pdf", None, count=10))
+        self.assertIsNone(conversion.resolve_pages("x.pdf", None, count=10))
 
     def test_resolve_clamps_last(self):
-        self.assertEqual(server.resolve_pages("x.pdf", (2, 99), count=5), (2, 5))
-        self.assertEqual(server.resolve_pages("x.pdf", (3, 5), count=5), (3, 5))
+        self.assertEqual(conversion.resolve_pages("x.pdf", (2, 99), count=5), (2, 5))
+        self.assertEqual(conversion.resolve_pages("x.pdf", (3, 5), count=5), (3, 5))
 
     def test_resolve_rejects_out_of_range(self):
-        with self.assertRaises(server.JobError):
-            server.resolve_pages("x.pdf", (6, 8), count=5)
-        with self.assertRaises(server.JobError):
-            server.resolve_pages("x.pdf", (0, 2), count=5)
+        with self.assertRaises(JobError):
+            conversion.resolve_pages("x.pdf", (6, 8), count=5)
+        with self.assertRaises(JobError):
+            conversion.resolve_pages("x.pdf", (0, 2), count=5)
 
     def test_build_preview_page_range(self):
         if not (shutil.which("gs") and shutil.which("pdfinfo")):
@@ -331,15 +334,15 @@ class PagesTests(unittest.TestCase):
 
 class CopiesTests(unittest.TestCase):
     def test_parse_valid(self):
-        self.assertEqual(server.parse_copies(None), 1)
-        self.assertEqual(server.parse_copies(""), 1)
-        self.assertEqual(server.parse_copies(" 5 "), 5)
-        self.assertEqual(server.parse_copies("99"), 99)
+        self.assertEqual(conversion.parse_copies(None), 1)
+        self.assertEqual(conversion.parse_copies(""), 1)
+        self.assertEqual(conversion.parse_copies(" 5 "), 5)
+        self.assertEqual(conversion.parse_copies("99"), 99)
 
     def test_parse_invalid(self):
         for bad in ("abc", "0", "100", "-2", "1.5", "两份"):
-            with self.assertRaises(server.JobError, msg=bad):
-                server.parse_copies(bad)
+            with self.assertRaises(JobError, msg=bad):
+                conversion.parse_copies(bad)
 
 
 class CleanupTests(unittest.TestCase):
