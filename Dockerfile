@@ -38,6 +38,7 @@ RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https:/
     && dnf -y install --setopt=install_weak_deps=False \
         python3 \
         python3-pillow \
+        python3-pip \
         ghostscript \
         poppler-utils \
         psutils \
@@ -49,6 +50,9 @@ RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https:/
         google-noto-sans-cjk-fonts \
     && dnf clean all \
     && rm -rf /var/cache/dnf
+
+# FastAPI + uvicorn（Fedora 仓库无此包，pip 安装）
+RUN pip install --no-cache-dir --break-system-packages fastapi uvicorn[standard] pydantic
 
 WORKDIR /app
 
@@ -68,4 +72,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 # 容器内以 root 运行：rootless podman 会把它映射回宿主 uid 1000，
 # 才能写入宿主持久化目录 /data（改非 root 会 PermissionError，勿动）
-ENTRYPOINT ["python3", "-u", "/app/server.py"]
+# FastAPI 通过 uvicorn 启动；--host 0.0.0.0 允许容器外访问
+ENTRYPOINT ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
