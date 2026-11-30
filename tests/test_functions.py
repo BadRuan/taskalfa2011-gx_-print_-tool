@@ -13,7 +13,7 @@ import unittest
 import server
 from app import config
 from app.errors import JobError
-from app.services import conversion, printer
+from app.services import conversion, jobs, printer
 
 
 def _block(tag, body_dwords):
@@ -200,36 +200,36 @@ class SanitizeMsgTests(unittest.TestCase):
     """规则：整条不含中文、且含 3+ 连续英文字母 → 换成状态默认文案；其余保留。"""
 
     def test_chinese_kept(self):
-        self.assertEqual(server.sanitize_msg("error", "发送失败：打印机未响应"), "发送失败：打印机未响应")
+        self.assertEqual(jobs.sanitize_msg("error", "发送失败：打印机未响应"), "发送失败：打印机未响应")
 
     def test_mixed_chinese_english_kept(self):
         # 旧规则（含 3+ 字母就整条换）会把中文错误误伤成「打印机未响应」
-        self.assertEqual(server.sanitize_msg("error", "文件已损坏或不是有效的 PDF"),
+        self.assertEqual(jobs.sanitize_msg("error", "文件已损坏或不是有效的 PDF"),
                          "文件已损坏或不是有效的 PDF")
-        self.assertEqual(server.sanitize_msg("error", "文档转换失败：该文件格式暂不支持或文件已损坏"),
+        self.assertEqual(jobs.sanitize_msg("error", "文档转换失败：该文件格式暂不支持或文件已损坏"),
                          "文档转换失败：该文件格式暂不支持或文件已损坏")
 
     def test_english_replaced_by_status_default(self):
-        self.assertEqual(server.sanitize_msg("error", "convert failed: source file"),
+        self.assertEqual(jobs.sanitize_msg("error", "convert failed: source file"),
                          "发送失败：打印机未响应或未就绪")
-        self.assertEqual(server.sanitize_msg("done", "filter exit 3"), "已发送到打印机")
+        self.assertEqual(jobs.sanitize_msg("done", "filter exit 3"), "已发送到打印机")
 
     def test_empty_uses_default(self):
         # 现状：空消息只映射 done，其余状态落到「处理中…」
-        self.assertEqual(server.sanitize_msg("done", ""), "已发送到打印机")
-        self.assertEqual(server.sanitize_msg("pending", ""), "处理中…")
-        self.assertEqual(server.sanitize_msg("unknown", None), "处理中…")
+        self.assertEqual(jobs.sanitize_msg("done", ""), "已发送到打印机")
+        self.assertEqual(jobs.sanitize_msg("pending", ""), "处理中…")
+        self.assertEqual(jobs.sanitize_msg("unknown", None), "处理中…")
 
 
 class FmtTsTests(unittest.TestCase):
     def test_uses_local_time(self):
         ts = 1700000000
-        self.assertEqual(server.fmt_ts(ts),
+        self.assertEqual(jobs.fmt_ts(ts),
                          time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)))
 
     def test_empty(self):
-        self.assertEqual(server.fmt_ts(0), "")
-        self.assertEqual(server.fmt_ts(None), "")
+        self.assertEqual(jobs.fmt_ts(0), "")
+        self.assertEqual(jobs.fmt_ts(None), "")
 
 
 class ToPdfTests(unittest.TestCase):
@@ -348,34 +348,34 @@ class CopiesTests(unittest.TestCase):
 class CleanupTests(unittest.TestCase):
     def test_cleanup_removes_expired_done_jobs(self):
         old_id, keep_id = "deadbeef", "cafebabe"
-        with server._lock:
-            server._jobs[old_id] = {"id": old_id, "status": "done",
+        with jobs._lock:
+            jobs._jobs[old_id] = {"id": old_id, "status": "done",
                                     "created_ts": time.time() - 8 * 86400}
-            server._jobs[keep_id] = {"id": keep_id, "status": "done",
+            jobs._jobs[keep_id] = {"id": keep_id, "status": "done",
                                      "created_ts": time.time()}
-        os.makedirs(os.path.join(server.JOBS_DIR, old_id), exist_ok=True)
+        os.makedirs(os.path.join(jobs.JOBS_DIR, old_id), exist_ok=True)
         try:
-            server._cleanup()                     # 加锁执行，不与 worker 抢 _jobs
-            with server._lock:
-                self.assertNotIn(old_id, server._jobs)
-                self.assertIn(keep_id, server._jobs)   # 未过期的保留
+            jobs._cleanup()                     # 加锁执行，不与 worker 抢 _jobs
+            with jobs._lock:
+                self.assertNotIn(old_id, jobs._jobs)
+                self.assertIn(keep_id, jobs._jobs)   # 未过期的保留
         finally:
-            with server._lock:
-                server._jobs.pop(keep_id, None)
-                server._jobs.pop(old_id, None)
+            with jobs._lock:
+                jobs._jobs.pop(keep_id, None)
+                jobs._jobs.pop(old_id, None)
 
     def test_cleanup_keeps_active_jobs(self):
         jid = "abcdef01"
-        with server._lock:
-            server._jobs[jid] = {"id": jid, "status": "printing",
+        with jobs._lock:
+            jobs._jobs[jid] = {"id": jid, "status": "printing",
                                  "created_ts": time.time() - 8 * 86400}
         try:
-            server._cleanup()
-            with server._lock:
-                self.assertIn(jid, server._jobs)
+            jobs._cleanup()
+            with jobs._lock:
+                self.assertIn(jid, jobs._jobs)
         finally:
-            with server._lock:
-                server._jobs.pop(jid, None)
+            with jobs._lock:
+                jobs._jobs.pop(jid, None)
 
 
 class SkipUnlessTools(unittest.TestCase):
