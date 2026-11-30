@@ -21,6 +21,9 @@ _lock = threading.RLock()
 _jobs: dict[str, dict[str, Any]] = {}
 _queue: list[str] = []
 
+# 模块加载时从磁盘恢复持久化的作业记录（重启不丢历史）
+_load()
+
 
 def fmt_ts(ts: float | None) -> str:
     """时间戳转本地时区展示串；空/0 返回空串。"""
