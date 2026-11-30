@@ -87,8 +87,14 @@ def page_box(paper: str) -> tuple[int, int]:
 
 
 def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
-    """把 PDF 转成 CUPS 光栅（8bpc 灰度、固定可打印区几何）。"""
+    """把 PDF 转成 CUPS 光栅（8bpc 灰度、固定可打印区几何）。
+
+    opts["rotate"]: 顺时针旋转角度（0/90/180/270），90/270 时交换宽高并注入旋转指令。
+    """
     w, h = page_box(opts["paper"])
+    rotate = opts.get("rotate", 0)
+    if rotate in (90, 270):
+        w, h = h, w
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=cups",
            "-r%d" % RASTER_DPI,
            "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
@@ -103,6 +109,9 @@ def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
     if opts.get("fit"):
         cmd += ["-dPDFFitPage"]
     cmd += ["-sOutputFile=" + raster]
+    if rotate:
+        ps_rotate = "%d rotate" % (-rotate)
+        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % ps_rotate, "-f"]
     if not opts.get("fit"):
         # 非缩放：把整页按不可打印边距整体下移左移，居中裁掉边距外的部分
         mx, my = PAGE_MARGIN

@@ -118,6 +118,7 @@ def _worker() -> None:
                 "copies": job["copies"],
                 "duplex": job["duplex"],
                 "fit": job["fit"],
+                "rotate": job.get("rotate", 0),
                 "pages": conversion.resolve_pages(pdf, job.get("pages")),
                 "title": job["name"],
             }
@@ -300,6 +301,13 @@ def submit_print(
     fit = fields.get("fit") in ("1", "true", "on")
     pages = conversion.parse_pages(fields.get("pages"))
     copies = conversion.parse_copies(fields.get("copies"))
+    # rotate: 仅接受 0/90/180/270，非法值归零
+    try:
+        rotate = int(fields.get("rotate", 0))
+    except (ValueError, TypeError):
+        rotate = 0
+    if rotate not in (0, 90, 180, 270):
+        rotate = 0
     name = os.path.basename(files[0][0])[:80] if files else ""
     size = sum(len(p) for _, p in files)
     if token:
@@ -317,6 +325,10 @@ def submit_print(
                 paper = meta["paper"]
             if "fit" in meta:
                 fit = bool(meta["fit"])
+            if "rotate" in meta:
+                mr = meta["rotate"]
+                if mr in (0, 90, 180, 270):
+                    rotate = mr
             if "pages" in meta:
                 mp = meta.get("pages")
                 pages = (
@@ -338,6 +350,7 @@ def submit_print(
         "paper": paper,
         "dpi": RASTER_DPI,
         "fit": fit,
+        "rotate": rotate,
         "pages": pages,
         "status": "pending",
         "message": "排队中",

@@ -49,7 +49,14 @@ async def submit_preview(request: Request) -> dict[str, Any]:
             "fit": fields.get("fit") in ("1", "true", "on"),
             "pages": conversion.parse_pages(fields.get("pages")),
         }
-        info = await run_in_threadpool(preview.build_preview, files, meta)
+        # rotate: 仅接受 0/90/180/270，非法值归零
+        try:
+            rotate = int(fields.get("rotate", 0))
+        except (ValueError, TypeError):
+            rotate = 0
+        if rotate not in (0, 90, 180, 270):
+            rotate = 0
+        info = await run_in_threadpool(preview.build_preview, files, meta, rotate)
     except JobError:
         raise                      # → 400 / 413 全局处理器（错误体 {"error": ...}）
     except Exception:

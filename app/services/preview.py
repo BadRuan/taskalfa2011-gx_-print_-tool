@@ -20,15 +20,25 @@ PREVIEW_KEEP_HOURS = 24
 os.makedirs(PREVIEW_DIR, exist_ok=True)
 
 
-def render_preview_page(pdf: str, png: str, page: int, paper: str, fit: bool) -> None:
-    """用和正式打印完全相同的几何参数渲染单页 PNG（缩放/裁边一致）。"""
+def render_preview_page(pdf: str, png: str, page: int, paper: str, fit: bool,
+                        rotate: int = 0) -> None:
+    """用和正式打印完全相同的几何参数渲染单页 PNG（缩放/裁边一致）。
+
+    rotate: 顺时针旋转角度（0/90/180/270），90/270 时交换宽高并注入旋转指令。
+    """
     w, h = conversion.page_box(paper)
+    if rotate in (90, 270):
+        w, h = h, w
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pnggray",
            "-r%d" % PREVIEW_DPI,
            "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
            "-dFIXEDMEDIA",
            "-dFirstPage=%d" % page, "-dLastPage=%d" % page,
            "-sOutputFile=" + png]
+    if rotate:
+        # PostScript 旋转：translate 到中心 → rotate → translate 回来
+        ps_rotate = "%d rotate" % (-rotate)
+        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % ps_rotate, "-f"]
     if fit:
         cmd += ["-dPDFFitPage", pdf]
     else:
@@ -38,8 +48,11 @@ def render_preview_page(pdf: str, png: str, page: int, paper: str, fit: bool) ->
 
 
 def build_preview(upload_parts: list[tuple[str, bytes]],
-                  meta: dict[str, Any]) -> dict[str, Any]:
-    """上传文件 → 转 PDF → 渲染前若干页 PNG，返回前端渲染预览所需的元信息。"""
+                  meta: dict[str, Any], rotate: int = 0) -> dict[str, Any]:
+    """上传文件 → 转 PDF → 渲染前若干页 PNG，返回前端渲染预览所需的元信息。
+
+    rotate: 顺时针旋转角度（0/90/180/270），写入 meta.json 供打印时复用。
+    """
     token = uuid.uuid4().hex[:16]
     workdir = os.path.join(PREVIEW_DIR, token)
     os.makedirs(workdir, exist_ok=True)
@@ -76,12 +89,13 @@ def build_preview(upload_parts: list[tuple[str, bytes]],
     with open(os.path.join(workdir, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({"name": "、".join(names)[:80], "size": total,
                    "created": time.time(), "paper": paper, "fit": fit,
+                   "rotate": rotate,
                    "pages": list(rng) if rng else None}, f, ensure_ascii=False)
     rendered = min(span, PREVIEW_MAX_PAGES)
     images = []
     for page in range(first, first + rendered):
         png = os.path.join(workdir, "p%d.png" % page)
-        render_preview_page(target, png, page, paper, fit)
+        render_preview_page(target, png, page, paper, fit, rotate)
         pw = ph = 0
         with open(png, "rb") as f:
             head = f.read(24)
