@@ -1044,6 +1044,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(
                 {"printer": printer_status(), "jobs": [job_view(j) for j in jobs]},
                 ensure_ascii=False))
+        elif path == "/api/jobs":
+            # 历史页专用：全量作业（无 30 条截断），仍按 created_ts 倒序
+            jobs = sorted(_jobs.values(), key=lambda j: j.get("created_ts", 0),
+                          reverse=True)
+            self._send(200, json.dumps({"jobs": [job_view(j) for j in jobs]},
+                                        ensure_ascii=False))
         else:
             self._send(404, json.dumps({"error": "未找到该接口"}, ensure_ascii=False))
 

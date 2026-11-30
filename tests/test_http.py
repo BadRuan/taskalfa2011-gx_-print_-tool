@@ -2,6 +2,7 @@
 """HTTP 冒烟测试：起一个临时端口的真实服务（打印机指向闭合端口，秒失败）。"""
 import json
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -228,6 +229,40 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(job["pages"], [2, 3])
         self.assertEqual(job["name"], "预览文件.pdf")
         self.assertEqual(job["copies"], 2)
+
+    def test_api_jobs_full_list_desc(self):
+        # GET /api/jobs：全量作业（无 30 条截断），按 created_ts 倒序，
+        # 复用 job_view 的中文展示字段（*_text）与 client_ip。
+        # 宿主无 gs：make_test_pdf 生成走不通，换成最小 PDF（入口仍是 POST /api/test）
+        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        with tmp:
+            tmp.write(b"%PDF-1.4\n%%EOF")
+        orig = server.make_test_pdf
+        server.make_test_pdf = lambda: tmp.name
+        try:
+            status, body = self._post("/api/test")
+            self.assertEqual(status, 200, body)
+            older = json.loads(body)["job"]
+            time.sleep(0.05)                   # 保证 created_ts 严格大于前一条
+            status, body = self._post("/api/test")
+            self.assertEqual(status, 200, body)
+            newer = json.loads(body)["job"]
+        finally:
+            server.make_test_pdf = orig
+            os.unlink(tmp.name)
+        status, body = self._get("/api/jobs")
+        self.assertEqual(status, 200, body)
+        jobs = json.loads(body)["jobs"]
+        self.assertTrue(jobs)
+        self.assertEqual(jobs[0]["id"], newer["id"])
+        self.assertIn(older["id"], [j["id"] for j in jobs])
+        ts = [j["created_ts"] for j in jobs]
+        self.assertEqual(ts, sorted(ts, reverse=True))
+        head = jobs[0]
+        self.assertIn("client_ip", head)
+        for field in ("status_text", "duplex_text", "created_text",
+                      "finished_text", "paper_text", "size_text"):
+            self.assertIn(field, head)
 
     def test_print_token_legacy_meta_falls_back_to_fields(self):
         # 旧预览目录的 meta.json 没有 paper/fit/pages → 回落到表单字段
