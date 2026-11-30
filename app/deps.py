@@ -24,9 +24,9 @@ def client_ip(request: Request) -> str:
 async def read_upload(request: Request) -> tuple[dict[str, str], list[tuple[str, bytes]]]:
     """解析 multipart 上传：字段值 .strip()，任意带 filename 的 part 算文件（文件名原文）。"""
     try:
-        length = int(request.headers.get("content-length") or 0)
+        length = int(request.headers.get("content-length") or "")
     except ValueError:
-        length = -1          # Content-Length 不是数字（如 "abc"）
+        length = -1          # Content-Length 缺失/为空/不是数字（如 "abc"）
     if length < 0:
         raise JobError("请求头 Content-Length 不合法")
     if length > MAX_UPLOAD:
@@ -39,9 +39,10 @@ async def read_upload(request: Request) -> tuple[dict[str, str], list[tuple[str,
         if filename:
             files.append((filename, await value.read()))
             await value.close()          # UploadFile 自带 SpooledTemporaryFile，读完即关
-        elif isinstance(value, str):
-            fields[name] = value.strip()
-        else:
-            fields[name] = (await value.read()).decode("utf-8", "replace").strip()
-            await value.close()
+        elif name:
+            if isinstance(value, str):
+                fields[name] = value.strip()
+            else:
+                fields[name] = (await value.read()).decode("utf-8", "replace").strip()
+                await value.close()
     return fields, files

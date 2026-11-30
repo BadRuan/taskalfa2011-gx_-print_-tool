@@ -228,13 +228,15 @@ class DepsTests(unittest.TestCase):
     """deps 共享 HTTP 依赖：来源 IP 解析与上传预检。"""
 
     @staticmethod
-    def _request(headers=(), client=("10.0.0.9", 5000)):
+    def _request(headers=(), client=("10.0.0.9", 5000), body=None):
         scope = {"type": "http", "headers": [(k.encode(), v.encode()) for k, v in headers]}
         if client is not None:
             scope["client"] = client
 
         async def receive():
-            return {"type": "http.disconnect"}
+            if body is None:
+                return {"type": "http.disconnect"}
+            return {"type": "http.request", "body": body, "more_body": False}
 
         return Request(scope, receive)
 
@@ -261,6 +263,28 @@ class DepsTests(unittest.TestCase):
              ("content-length", "abc")])
         with self.assertRaises(JobError):
             asyncio.run(read_upload(req))
+
+    def test_read_upload_rejects_missing_content_length(self):
+        # 缺 Content-Length 必须直接拒绝（否则 chunked 无界体绕过 300MB 上限）
+        raw = (b"--x\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n"
+               b"--x--\r\n")
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x")], body=raw)
+        with self.assertRaises(JobError) as cm:
+            asyncio.run(read_upload(req))
+        self.assertIn("Content-Length", str(cm.exception))
+
+    def test_read_upload_drops_empty_name_field(self):
+        # 空 name 的 field part 对齐旧 _parse_multipart 的 elif name: 语义 → 丢弃
+        raw = (b"--x\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nv\r\n"
+               b"--x\r\nContent-Disposition: form-data; name=\"ok\"\r\n\r\nval\r\n"
+               b"--x--\r\n")
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("content-length", str(len(raw)))], body=raw)
+        fields, _files = asyncio.run(read_upload(req))
+        self.assertNotIn("", fields)
+        self.assertEqual(fields["ok"], "val")
 
 
 class SanitizeMsgTests(unittest.TestCase):
