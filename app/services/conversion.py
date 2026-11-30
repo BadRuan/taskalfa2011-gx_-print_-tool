@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """文档转换服务（从 app/server.py 平移）：转 PDF、光栅化、KPSL 打包、页码/份数解析。"""
+import logging
 import os
 import re
 import shutil
 import struct
 import subprocess
-import traceback
 from typing import Any
 
 try:
@@ -14,7 +14,16 @@ try:
 except Exception:
     HAVE_PIL = False
 
-from app.config import DATA_DIR, FILTER, IMAGEABLE, PAGE_MARGIN, PAPERS, RASTER_DPI
+from app.config import (
+    CUPS_HDR_LEN,
+    DATA_DIR,
+    FILTER,
+    IMAGEABLE,
+    PAGES_RE,
+    PAGE_MARGIN,
+    PAPERS,
+    RASTER_DPI,
+)
 from app.errors import JobError
 
 
@@ -56,7 +65,7 @@ def to_pdf(src: str, outdir: str) -> str:
               "-env:UserInstallation=" + prof,
               "--convert-to", "pdf", "--outdir", outdir, src], timeout=600)
     except Exception:
-        traceback.print_exc()   # 真实原因（libreoffice 的 stderr）进容器日志
+        logging.exception("libreoffice 转换异常")  # 真实原因进容器日志
         # 容错：libreoffice 偶发非零退出但仍可能已产出 PDF，先看产物再定
     if os.path.exists(out):
         return out
@@ -101,9 +110,6 @@ def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
     else:
         cmd += [pdf]
     _run(cmd)
-
-
-CUPS_HDR_LEN = 1796
 
 
 def patch_raster_header(raster: str, duplex: bool, tumble: bool) -> int:
@@ -171,7 +177,9 @@ def patch_s_field(data: bytes, val: int = 0x10000) -> bytes:
     return bytes(out)
 
 
-def raster_to_kpsl(raster: str, kpsl: str, opts: dict[str, Any], job_id: str) -> int:
+def raster_to_kpsl(
+    raster: str, kpsl: str, opts: dict[str, Any], job_id: str
+) -> int:
     """光栅经 rastertokpsl 滤镜打包成 KPSL 流并做 S/C 块修正，返回字节数。"""
     # 只传 PageSize。传 Resolution= 会让滤镜把 G 块分辨率写成 (1,1)、条带高度
     # 变成 608/640，整页几何随之错位。
@@ -211,9 +219,6 @@ def pdf_page_count(pdf: str) -> int:
     if not m:
         raise RuntimeError("pdfinfo: no Pages field")
     return int(m.group(1))
-
-
-PAGES_RE = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*$")
 
 
 def parse_pages(text: str | None) -> tuple[int, int] | None:

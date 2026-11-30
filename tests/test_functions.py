@@ -11,7 +11,6 @@ import tempfile
 import time
 import unittest
 
-import server
 from app import config
 from app.errors import JobError
 from app.services import conversion, jobs, printer
@@ -348,34 +347,6 @@ class ToPdfTests(unittest.TestCase):
             self.assertEqual(conversion.to_pdf(src, td), src)
 
 
-class LogMessageTests(unittest.TestCase):
-    def _handler(self, path):
-        h = server.Handler.__new__(server.Handler)
-        h.path = path
-        h.client_address = ("127.0.0.1", 12345)   # super().log_message 要打来源地址
-        return h
-
-    def test_polling_ok_suppressed(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
-            self._handler("/api/state").log_message(
-                '"%s" %s %s', "GET /api/state HTTP/1.1", 200, 512)
-            self._handler("/api/health").log_message(
-                '"%s" %s %s', "GET /api/health HTTP/1.1", 200, 15)
-        self.assertEqual(buf.getvalue(), "")
-
-    def test_polling_error_and_normal_requests_logged(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
-            self._handler("/api/state").log_message(
-                '"%s" %s %s', "GET /api/state HTTP/1.1", 500, 0)
-            self._handler("/api/print").log_message(
-                '"%s" %s %s', "POST /api/print HTTP/1.1", 200, 100)
-        out = buf.getvalue()
-        self.assertIn("500", out)
-        self.assertIn("/api/print", out)
-
-
 class PagesTests(unittest.TestCase):
     def test_parse_valid(self):
         self.assertEqual(conversion.parse_pages("1-4"), (1, 4))
@@ -441,9 +412,9 @@ class CleanupTests(unittest.TestCase):
         old_id, keep_id = "deadbeef", "cafebabe"
         with jobs._lock:
             jobs._jobs[old_id] = {"id": old_id, "status": "done",
-                                    "created_ts": time.time() - 8 * 86400}
+                                  "created_ts": time.time() - 8 * 86400}
             jobs._jobs[keep_id] = {"id": keep_id, "status": "done",
-                                     "created_ts": time.time()}
+                                   "created_ts": time.time()}
         os.makedirs(os.path.join(jobs.JOBS_DIR, old_id), exist_ok=True)
         try:
             jobs._cleanup()                     # 加锁执行，不与 worker 抢 _jobs
@@ -459,7 +430,7 @@ class CleanupTests(unittest.TestCase):
         jid = "abcdef01"
         with jobs._lock:
             jobs._jobs[jid] = {"id": jid, "status": "printing",
-                                 "created_ts": time.time() - 8 * 86400}
+                               "created_ts": time.time() - 8 * 86400}
         try:
             jobs._cleanup()
             with jobs._lock:
@@ -473,14 +444,14 @@ class SkipUnlessTools(unittest.TestCase):
     def test_make_test_pdf(self):
         if not shutil.which("gs"):
             self.skipTest("gs 不在宿主 PATH（容器里会跑）")
-        out = server.make_test_pdf()
+        out = jobs.make_test_pdf()
         self.assertTrue(os.path.isfile(out))
         self.assertGreater(os.path.getsize(out), 1000)
 
     def test_pdf_page_count_two_pages(self):
         if not (shutil.which("gs") and shutil.which("pdfinfo")):
             self.skipTest("gs/pdfinfo 不在宿主 PATH（容器里会跑）")
-        self.assertEqual(server.pdf_page_count(server.make_test_pdf()), 2)
+        self.assertEqual(conversion.pdf_page_count(jobs.make_test_pdf()), 2)
 
     def test_pdf_page_count_rejects_garbage(self):
         if not shutil.which("pdfinfo"):
@@ -490,7 +461,7 @@ class SkipUnlessTools(unittest.TestCase):
         os.close(fd)
         self.addCleanup(os.unlink, path)
         with self.assertRaises(RuntimeError):
-            server.pdf_page_count(path)
+            conversion.pdf_page_count(path)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """集中配置：环境变量与打印常量（与 app/server.py 顶部 1:1 一致）。"""
 import os
+import re
 
 # ---------------------------------------------------------------- config
 PRINTER_IP: str = os.environ.get("PRINTER_IP", "192.168.0.199")
@@ -39,3 +40,9 @@ PAGE_MARGIN: tuple[int, int] = (12, 10)
 # 打印机物理分辨率 600x600；不要用 300/1200——滤镜会按 PPD 默认值解释，
 # 光栅分辨率与它声明的分辨率不一致时几何会整体错位。
 RASTER_DPI: int = 600
+
+# CUPS 光栅文件头长度（字节）：patch_raster_header 改 duplex/翻转位的定位基准。
+CUPS_HDR_LEN: int = 1796
+
+# 页码范围「起-止」解析用（如 "1-4"）。
+PAGES_RE: re.Pattern[str] = re.compile(r"^\s*(\d+)\s*-\s*(\d+)\s*$")

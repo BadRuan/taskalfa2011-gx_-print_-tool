@@ -7,16 +7,17 @@ import shutil
 import threading
 import time
 import traceback
+import uuid
 from typing import Any
 
-from app.config import DATA_DIR, KEEP_DAYS
+from app.config import DATA_DIR, KEEP_DAYS, PAPERS, RASTER_DPI
 from app.errors import JobError
 from app.services import conversion, sending
 
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 os.makedirs(JOBS_DIR, exist_ok=True)
 
-_lock: threading.RLock = threading.RLock()
+_lock = threading.RLock()
 _jobs: dict[str, dict[str, Any]] = {}
 _queue: list[str] = []
 
@@ -268,3 +269,116 @@ def job_view(job: dict) -> dict:
     size = job.get("size") or 0
     out["size_text"] = ("%.1f KB" % (size / 1024.0)) if size < 1024 * 1024 else ("%.1f MB" % (size / 1048576.0))
     return out
+
+
+def list_jobs(limit: int | None = None) -> list[dict[str, Any]]:
+    """按创建时间倒序返回作业列表（可截断），供 /api/state、/api/jobs 查询。
+
+    ``limit`` 为 ``None`` 时返回全部（``[:None]`` 即不截断）。
+    """
+    with _lock:
+        ordered = sorted(
+            _jobs.values(), key=lambda j: j.get("created_ts", 0), reverse=True
+        )
+    return ordered[:limit]
+
+
+def submit_print(
+    fields: dict[str, str], files: list[tuple[str, bytes]], ip: str
+) -> dict[str, Any]:
+    """把一次打印请求（表单字段 + 上传分片）解析、校验并排入队列，返回作业。
+
+    几何参数（paper/fit/pages）在带预览 token 时以预览 meta 为权威：预览渲染成
+    什么样就打什么样（旧 ``_handle_print`` 语义平移）。校验不通过抛 ``JobError``。
+    """
+    from app.services.preview import PREVIEW_DIR  # 避免与 preview 的顶层导入环
+
+    token = (fields.get("token") or "").strip()
+    if not files and not token:
+        raise JobError("没有收到文件")
+    paper = fields.get("paper") if fields.get("paper") in PAPERS else "A4"
+    fit = fields.get("fit") in ("1", "true", "on")
+    pages = conversion.parse_pages(fields.get("pages"))
+    copies = conversion.parse_copies(fields.get("copies"))
+    name = os.path.basename(files[0][0])[:80] if files else ""
+    size = sum(len(p) for _, p in files)
+    if token:
+        if not re.match(r"^[0-9a-f]{8,32}$", token):
+            raise JobError("预览标识不合法")
+        pdir = os.path.join(PREVIEW_DIR, token)
+        if not os.path.isfile(os.path.join(pdir, "job.pdf")):
+            raise JobError("预览已过期，请重新选择文件")
+        try:
+            with open(os.path.join(pdir, "meta.json"), "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            name = meta.get("name") or name
+            size = meta.get("size") or size
+            if meta.get("paper") in PAPERS:
+                paper = meta["paper"]
+            if "fit" in meta:
+                fit = bool(meta["fit"])
+            if "pages" in meta:
+                mp = meta.get("pages")
+                pages = (
+                    (int(mp[0]), int(mp[1]))
+                    if isinstance(mp, list) and len(mp) == 2
+                    else None
+                )
+        except Exception:
+            pass
+        name = name or "打印预览.pdf"
+    job = {
+        "id": uuid.uuid4().hex[:8],
+        "name": name or "未命名文件",
+        "size": size,
+        "copies": copies,
+        "duplex": fields.get("duplex")
+        if fields.get("duplex") in ("long", "short")
+        else "off",
+        "paper": paper,
+        "dpi": RASTER_DPI,
+        "fit": fit,
+        "pages": pages,
+        "status": "pending",
+        "message": "排队中",
+        "client_ip": ip,
+        "created_ts": time.time(),
+    }
+    if token:
+        src = os.path.join(PREVIEW_DIR, token, "job.pdf")
+        workdir = os.path.join(JOBS_DIR, job["id"])
+        os.makedirs(workdir, exist_ok=True)
+        shutil.copyfile(src, os.path.join(workdir, "job.pdf"))
+        job["files"] = ["job.pdf"]
+        job["file"] = "job.pdf"
+        _push_job(job)
+    else:
+        enqueue(job, files)
+    return job
+
+
+def submit_test(ip: str) -> dict[str, Any]:
+    """生成测试页作业并排入队列，返回作业（旧 ``_handle_test`` 语义平移）。
+
+    生成失败（如 ghostscript 缺失）不捕获，交由调用方转 500。
+    """
+    pdf = make_test_pdf()
+    job = {
+        "id": "test-" + uuid.uuid4().hex[:6],
+        "name": "测试页.pdf",
+        "size": os.path.getsize(pdf),
+        "copies": 1,
+        "duplex": "long",
+        "paper": "A4",
+        "dpi": 600,
+        "fit": False,
+        "pages": None,
+        "status": "pending",
+        "message": "排队中",
+        "client_ip": ip,
+        "created_ts": time.time(),
+    }
+    with open(pdf, "rb") as f:
+        payload = f.read()
+    enqueue(job, [("test.pdf", payload)])
+    return job
