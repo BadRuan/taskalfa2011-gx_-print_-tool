@@ -61,7 +61,7 @@ RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https:/
 RUN pip install --no-cache-dir --break-system-packages \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
     --trusted-host pypi.tuna.tsinghua.edu.cn \
-    fastapi uvicorn[standard] pydantic
+    fastapi uvicorn[standard] pydantic python-multipart
 
 WORKDIR /app
 
