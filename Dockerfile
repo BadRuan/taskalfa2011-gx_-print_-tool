@@ -66,7 +66,8 @@ RUN pip install --no-cache-dir --break-system-packages \
 WORKDIR /app
 
 # 服务代码 + 京瓷官方滤镜（--chmod 直接在 COPY 层设执行位，省一层）
-COPY --chmod=755 app/ /app/
+# 注意：COPY app /app/app 保留目录结构，使 `import app.main` 能找到 /app/app/main.py
+COPY --chmod=755 app /app/app
 COPY --chmod=755 rastertokpsl_A3 /app/rastertokpsl_A3
 
 # 兜底目录；真实数据来自挂载卷，镜像内不存放任何业务数据
