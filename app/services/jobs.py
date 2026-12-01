@@ -414,16 +414,18 @@ def submit_preview_job(
               else "off")
 
     job_id = (fields.get("job_id") or "").strip()
+    # 复用判断与字段更新在同一把锁内完成：_jobs 里是共享 dict 引用，
+    # 锁外 update 会让并发预览产生半更新（reviewer minor #1）。
     with _lock:
         existing = _jobs.get(job_id) if job_id else None
-    if (existing is not None and existing.get("status") == "unprinted"
-            and existing.get("name") == name and existing.get("size") == size):
-        job = existing
-        job.update({"paper": paper, "fit": fit, "pages": pages, "copies": copies,
-                    "rotate": rotate, "duplex": duplex})
-        with _lock:
-            _save(job)
-    else:
+        reusable = (existing is not None and existing.get("status") == "unprinted"
+                    and existing.get("name") == name and existing.get("size") == size)
+        if reusable:
+            existing.update({"paper": paper, "fit": fit, "pages": pages, "copies": copies,
+                             "rotate": rotate, "duplex": duplex})
+            _save(existing)
+            job = existing
+    if not reusable:
         job = {
             "id": uuid.uuid4().hex[:8],
             "name": name or "未命名文件",

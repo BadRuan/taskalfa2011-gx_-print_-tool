@@ -515,6 +515,12 @@ class ExpiredIdsTests(unittest.TestCase):
         ids = db.expired_job_ids()
         self.assertEqual(set(ids), {"exp-done", "exp-error", "exp-unprinted"})
 
+    def test_expired_job_ids_falls_back_to_created_when_finished_missing(self):
+        # 终态记录缺 finished_ts 时 COALESCE 回退 created_ts 计龄（历史数据兼容）
+        old = time.time() - (config.KEEP_DAYS + 1) * 86400
+        self._seed("no-finish", "done", created_ts=old, finished_ts=None)
+        self.assertIn("no-finish", db.expired_job_ids())
+
     def test_expired_job_ids_does_not_delete_rows(self):
         old = time.time() - (config.KEEP_DAYS + 1) * 86400
         self._seed("keep-row", "done", created_ts=old, finished_ts=old)
