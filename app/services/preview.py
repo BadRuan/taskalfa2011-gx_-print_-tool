@@ -20,25 +20,31 @@ PREVIEW_KEEP_HOURS = 24
 os.makedirs(PREVIEW_DIR, exist_ok=True)
 
 
-def render_preview_page(pdf: str, png: str, page: int, paper: str, fit: bool,
-                        rotate: int = 0) -> None:
-    """用和正式打印完全相同的几何参数渲染单页 PNG（缩放/裁边一致）。
+def meta_for_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
+    """取某页 effective 参数（per_page 优先，越界/非法回退全局，不抛错）。
 
-    rotate: 顺时针旋转角度（0/90/180/270），90/270 时交换宽高并注入旋转指令。
+    返回 {'rotate': int, 'scale': number, 'fit_to_page': bool}；
+    meta['per_page'] 的键为 1-based 页码字符串。与正式渲染共用同一套归一逻辑。
     """
-    w, h = conversion.page_box(paper)
-    if rotate in (90, 270):
-        w, h = h, w
+    return conversion.effective_page(meta, page)
+
+
+def render_preview_page(pdf: str, png: str, page: int, paper: str, fit: bool,
+                        rotate: int = 0, scale: int | float = 100) -> None:
+    """用和正式打印完全相同的几何参数渲染单页 PNG（缩放/旋转/裁边一致）。
+
+    纸张几何恒定；rotate/scale 由 BeginPage 变换矩阵施加（裁定13），
+    90/270 按 min/max 缩小居中，保证与 CUPS 光栅渲染一致（WYSIWYG）。
+    """
+    w, h, ps = conversion.page_transform(paper, rotate, scale)
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pnggray",
            "-r%d" % PREVIEW_DPI,
            "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
            "-dFIXEDMEDIA",
            "-dFirstPage=%d" % page, "-dLastPage=%d" % page,
            "-sOutputFile=" + png]
-    if rotate:
-        # PostScript 旋转：translate 到中心 → rotate → translate 回来
-        ps_rotate = "%d rotate" % (-rotate)
-        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % ps_rotate, "-f"]
+    if ps:
+        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % ps, "-f"]
     if fit:
         cmd += ["-dPDFFitPage", pdf]
     else:
@@ -48,10 +54,12 @@ def render_preview_page(pdf: str, png: str, page: int, paper: str, fit: bool,
 
 
 def build_preview(upload_parts: list[tuple[str, bytes]],
-                  meta: dict[str, Any], rotate: int = 0) -> dict[str, Any]:
-    """上传文件 → 转 PDF → 渲染前若干页 PNG，返回前端渲染预览所需的元信息。
+                  meta: dict[str, Any], rotate: int = 0,
+                  per_page: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """上传文件 → 转 PDF → 渲染前若干页 PNG，返回预览元信息。
 
-    rotate: 顺时针旋转角度（0/90/180/270），写入 meta.json 供打印时复用。
+    rotate/per_page 写入 meta.json 供打印时复用；per_page 以 1-based 页码为键，
+    渲染每页时用 meta_for_page 取 effective 参数，保证 WYSIWYG。
     """
     token = uuid.uuid4().hex[:16]
     workdir = os.path.join(PREVIEW_DIR, token)
@@ -82,20 +90,27 @@ def build_preview(upload_parts: list[tuple[str, bytes]],
         raise JobError("文件里没有可打印的页面")
     paper = meta.get("paper", "A4")
     fit = bool(meta.get("fit"))
+    scale = conversion.coerce_scale(meta.get("scale", 100))
     rng = conversion.resolve_pages(target, meta.get("pages"), count)
     first, last = rng if rng else (1, count)
     span = last - first + 1
     # meta.json 是 token 打印的几何权威（WYSIWYG：预览什么样就打什么样）
+    meta_data: dict[str, Any] = {
+        "name": "、".join(names)[:80], "size": total,
+        "created": time.time(), "paper": paper, "fit": fit,
+        "fit_to_page": fit, "rotate": rotate, "scale": scale,
+        "pages": list(rng) if rng else None,
+        "per_page": per_page or {},
+    }
     with open(os.path.join(workdir, "meta.json"), "w", encoding="utf-8") as f:
-        json.dump({"name": "、".join(names)[:80], "size": total,
-                   "created": time.time(), "paper": paper, "fit": fit,
-                   "rotate": rotate,
-                   "pages": list(rng) if rng else None}, f, ensure_ascii=False)
+        json.dump(meta_data, f, ensure_ascii=False)
     rendered = min(span, PREVIEW_MAX_PAGES)
     images = []
     for page in range(first, first + rendered):
         png = os.path.join(workdir, "p%d.png" % page)
-        render_preview_page(target, png, page, paper, fit, rotate)
+        eff = meta_for_page(meta_data, page)
+        render_preview_page(target, png, page, paper, eff["fit_to_page"],
+                            eff["rotate"], eff["scale"])
         pw = ph = 0
         with open(png, "rb") as f:
             head = f.read(24)

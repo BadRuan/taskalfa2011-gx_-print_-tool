@@ -13,7 +13,7 @@ import unittest
 
 from app import config
 from app.errors import JobError
-from app.services import conversion, db, jobs, printer
+from app.services import conversion, db, jobs, preview, printer
 from app.services.preview import PREVIEW_DIR, build_preview
 
 try:
@@ -664,6 +664,146 @@ class SkipUnlessTools(unittest.TestCase):
         self.addCleanup(os.unlink, path)
         with self.assertRaises(RuntimeError):
             conversion.pdf_page_count(path)
+
+
+class MetaForPageTests(unittest.TestCase):
+    """per_page 优先级与回退：逐页参数覆盖全局，越界/非法值静默回退全局。"""
+
+    @staticmethod
+    def _meta(**overrides: object) -> dict:
+        meta: dict = {"rotate": 0, "scale": 100,
+                      "per_page": {"2": {"rotate": 90, "scale": 80}}}
+        meta.update(overrides)
+        return meta
+
+    def test_per_page_overrides_global(self):
+        eff = preview.meta_for_page(self._meta(), 2)
+        self.assertEqual(eff["rotate"], 90)
+        self.assertEqual(eff["scale"], 80)
+        self.assertFalse(eff["fit_to_page"])
+
+    def test_missing_page_falls_back_to_global(self):
+        eff = preview.meta_for_page(self._meta(fit=True), 1)
+        self.assertEqual(eff["rotate"], 0)
+        self.assertEqual(eff["scale"], 100)
+        self.assertTrue(eff["fit_to_page"])
+
+    def test_out_of_range_page_falls_back_without_error(self):
+        eff = preview.meta_for_page(self._meta(), 13)
+        self.assertEqual(eff["rotate"], 0)
+        self.assertEqual(eff["scale"], 100)
+
+    def test_invalid_per_page_values_fall_back(self):
+        meta = self._meta(rotate=180, scale=120,
+                          per_page={"1": {"rotate": 45, "scale": -5,
+                                          "fit_to_page": True}})
+        eff = preview.meta_for_page(meta, 1)
+        self.assertEqual(eff["rotate"], 180)
+        self.assertEqual(eff["scale"], 120)
+        self.assertTrue(eff["fit_to_page"])
+
+    def test_malformed_per_page_ignored(self):
+        eff = preview.meta_for_page(self._meta(per_page="bad"), 1)
+        self.assertEqual(eff, {"rotate": 0, "scale": 100, "fit_to_page": False})
+
+
+class ConcatRastersTests(unittest.TestCase):
+    """concat_rasters：仅首片保留 4 字节魔数，其余去魔数追加，页数不变。"""
+
+    @staticmethod
+    def _unit(page: int) -> bytes:
+        """构造一个 1 页 raster 片段（魔数 + 头 + 极小的体，体首字节编码页码）。"""
+        hdr = bytearray(conversion.CUPS_HDR_LEN)
+        struct.pack_into("<I", hdr, 372, 8)   # width
+        struct.pack_into("<I", hdr, 376, 2)   # height
+        struct.pack_into("<I", hdr, 392, 4)   # bpl
+        return b"RAST" + bytes(hdr) + bytes([page]) * (4 * 2)
+
+    @staticmethod
+    def _count_pages(data: bytes) -> int:
+        pos, pages = 4, 0
+        while pos + conversion.CUPS_HDR_LEN <= len(data):
+            bpl = struct.unpack("<I", data[pos + 392:pos + 396])[0]
+            height = struct.unpack("<I", data[pos + 376:pos + 380])[0]
+            if bpl <= 0 or height <= 0:
+                break
+            pages += 1
+            pos += conversion.CUPS_HDR_LEN + bpl * height
+        return pages
+
+    def test_strips_magic_from_all_but_first(self):
+        parts = [self._unit(1), self._unit(2), self._unit(3)]
+        out = conversion.concat_rasters(parts)
+        self.assertEqual(out.count(b"RAST"), 1)
+        self.assertEqual(self._count_pages(out), 3)
+        # 体里的页码顺序必须与输入一致
+        bodies = []
+        pos = 4
+        while pos + conversion.CUPS_HDR_LEN <= len(out):
+            body = pos + conversion.CUPS_HDR_LEN
+            bodies.append(out[body])
+            pos = body + 4 * 2
+        self.assertEqual(bodies, [1, 2, 3])
+
+    def test_empty_and_single(self):
+        self.assertEqual(conversion.concat_rasters([]), b"")
+        one = self._unit(1)
+        self.assertEqual(conversion.concat_rasters([one]), one)
+
+
+class PerPageRasterTests(unittest.TestCase):
+    """per_page 非空时 pdf_to_raster 逐页渲染并按页参数施加变换，再拼成一份栅格。"""
+
+    def test_renders_each_page_with_its_own_transform(self):
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], timeout: float = 600) -> bytes:
+            calls.append(list(cmd))
+            fp = next(a for a in cmd if a.startswith("-dFirstPage="))
+            page = int(fp.split("=", 1)[1])
+            unit = ConcatRastersTests._unit(page)
+            return unit
+
+        original = conversion._run
+        conversion._run = fake_run
+        try:
+            fd, pdf = tempfile.mkstemp(suffix=".pdf")
+            os.close(fd)
+            self.addCleanup(os.unlink, pdf)
+            fd, raster = tempfile.mkstemp(suffix=".raster")
+            os.close(fd)
+            self.addCleanup(os.unlink, raster)
+
+            opts = {
+                "paper": "A4", "fit": True, "rotate": 0, "scale": 100,
+                "pages": (1, 2),
+                "per_page": {"1": {"rotate": 0, "scale": 100},
+                             "2": {"rotate": 90, "scale": 80}},
+            }
+            conversion.pdf_to_raster(pdf, raster, opts)
+
+            def first_of(cmd):
+                return next(int(a.split("=", 1)[1]) for a in cmd
+                            if a.startswith("-dFirstPage="))
+
+            def last_of(cmd):
+                return next(int(a.split("=", 1)[1]) for a in cmd
+                            if a.startswith("-dLastPage="))
+
+            self.assertEqual(len(calls), 2, "每页各调用一次 gs")
+            self.assertEqual([first_of(c) for c in calls], [1, 2])
+            self.assertEqual([last_of(c) for c in calls], [1, 2])
+            # 第 1 页是单位变换：不应注入 BeginPage 旋转
+            self.assertFalse(any("setpagedevice" in a for a in calls[0]))
+            # 第 2 页 rotate=90：BeginPage 里应含 90 rotate
+            self.assertTrue(any("90 rotate" in a for a in calls[1]))
+
+            with open(raster, "rb") as f:
+                out = f.read()
+            self.assertEqual(out.count(b"RAST"), 1)
+            self.assertEqual(ConcatRastersTests._count_pages(out), 2)
+        finally:
+            conversion._run = original
 
 
 if __name__ == "__main__":

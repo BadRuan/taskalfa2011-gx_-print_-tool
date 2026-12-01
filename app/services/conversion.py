@@ -86,11 +86,149 @@ def page_box(paper: str) -> tuple[int, int]:
     return w - 2 * mx, h - 2 * my
 
 
+def valid_rotate(value: object) -> bool:
+    """值是否为渲染器接受的顺时针旋转角（0/90/180/270）。"""
+    try:
+        return int(value) in (0, 90, 180, 270)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return False
+
+
+def coerce_rotate(value: object, default: int = 0) -> int:
+    """把值归一为合法旋转角；非法/异常返回 default，不抛错。"""
+    try:
+        rot = int(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return default
+    return rot if rot in (0, 90, 180, 270) else default
+
+
+def valid_scale(value: object) -> bool:
+    """值是否为正数缩放比例（百分数）；布尔与非数值非法。"""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value > 0
+    try:
+        return float(value) > 0  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return False
+
+
+def coerce_scale(value: object, default: int | float = 100) -> int | float:
+    """把值归一为正数缩放（保留 int/float 原类型）；非法返回 default。"""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)) and value > 0:
+        return value
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return default
+    return num if num > 0 else default
+
+
+def effective_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
+    """取 1-based 页码的 effective 参数 {rotate, scale, fit_to_page}。
+
+    meta['per_page'] 以 1-based 页码字符串为键，逐页覆盖全局；页不存在、
+    条目非法或单项值非法时该项静默回退全局，任何输入都不抛错。
+    """
+    result: dict[str, Any] = {
+        "rotate": coerce_rotate(meta.get("rotate")),
+        "scale": coerce_scale(meta.get("scale")),
+        "fit_to_page": bool(meta.get("fit_to_page", meta.get("fit", False))),
+    }
+    per = meta.get("per_page")
+    if not isinstance(per, dict):
+        return result
+    entry = per.get(str(page))
+    if not isinstance(entry, dict):
+        return result
+    if "rotate" in entry:
+        result["rotate"] = coerce_rotate(entry["rotate"], result["rotate"])
+    if "scale" in entry:
+        result["scale"] = coerce_scale(entry["scale"], result["scale"])
+    if "fit_to_page" in entry:
+        result["fit_to_page"] = bool(entry["fit_to_page"])
+    return result
+
+
+def page_transform(paper: str, rotate: int = 0,
+                   scale: int | float = 100) -> tuple[int, int, str]:
+    """返回 (宽pt, 高pt, BeginPage 变换 PS)，纸张几何恒定（裁定13）。
+
+    DEVICEWIDTHPOINTS/DEVICEHEIGHTPOINTS 永远取 page_box(paper)，不随旋转交换；
+    旋转/缩放通过 BeginPage 变换矩阵绕可打印区中心施加。90/270 时内容先按
+    min/max 缩小再居中，保证旋转后的横向内容仍落在固定纸张盒内。
+    变换为单位矩阵时返回空 PS 串。
+    """
+    w, h = page_box(paper)
+    rot = coerce_rotate(rotate)
+    factor = min(w, h) / max(w, h) if rot in (90, 270) and w and h else 1.0
+    total = (coerce_scale(scale) / 100.0) * factor
+    if rot == 0 and abs(total - 1.0) < 1e-9:
+        return w, h, ""
+    ps = ("%.6g %.6g translate %.6g %.6g scale %d rotate %.6g %.6g translate"
+          % (w / 2.0, h / 2.0, total, total, -rot, -w / 2.0, -h / 2.0))
+    return w, h, ps
+
+
+def concat_rasters(parts: list[bytes]) -> bytes:
+    """把多份单页 CUPS 栅格拼成一份：仅首片保留 4 字节魔数，其余去魔数追加。
+
+    每片都是完整的一页（魔数 + 页头 + 页体），拼接后总页数等于片数。
+    """
+    if not parts:
+        return b""
+    out = bytearray(parts[0])
+    for part in parts[1:]:
+        out.extend(part[4:])
+    return bytes(out)
+
+
+def _render_page(pdf: str, page: int, paper: str, fit: bool,
+                 transform_ps: str) -> bytes:
+    """把单页渲染成内存 CUPS 栅格（%-stdout 捕获），返回带魔数的单页片段。"""
+    w, h = page_box(paper)
+    cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=cups",
+           "-r%d" % RASTER_DPI,
+           "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
+           "-dFIXEDMEDIA",
+           "-dcupsBitsPerColor=8", "-dcupsColorSpace=3",
+           "-dFirstPage=%d" % page, "-dLastPage=%d" % page,
+           "-sOutputFile=%stdout"]
+    if fit:
+        cmd += ["-dPDFFitPage"]
+    if transform_ps:
+        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % transform_ps, "-f"]
+    if not fit:
+        mx, my = PAGE_MARGIN
+        cmd += ["-c", "<</PageOffset [%d %d]>> setpagedevice" % (-mx, -my), "-f"]
+    cmd += [pdf]
+    return _run(cmd)
+
+
 def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
     """把 PDF 转成 CUPS 光栅（8bpc 灰度、固定可打印区几何）。
 
-    opts["rotate"]: 顺时针旋转角度（0/90/180/270），90/270 时交换宽高并注入旋转指令。
+    opts["per_page"] 非空时逐页渲染：每页按 effective_page 取 rotate/scale/fit，
+    经 page_transform 施加变换（纸张几何恒定），最后 concat_rasters 拼成一份。
+    否则走原来的单流路径（opts["rotate"] 全局旋转）。
     """
+    per = opts.get("per_page")
+    if isinstance(per, dict) and per:
+        paper = opts["paper"]
+        first, last = opts.get("pages") or (1, pdf_page_count(pdf))
+        parts: list[bytes] = []
+        for page in range(first, last + 1):
+            eff = effective_page(opts, page)
+            _, _, ps = page_transform(paper, eff["rotate"], eff["scale"])
+            parts.append(_render_page(pdf, page, paper, eff["fit_to_page"], ps))
+        with open(raster, "wb") as f:
+            f.write(concat_rasters(parts))
+        return
+
     w, h = page_box(opts["paper"])
     rotate = opts.get("rotate", 0)
     if rotate in (90, 270):

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """/api/preview 预览生成（POST）与页面 PNG 读取（GET）路由。"""
+import json
 import logging
 import os
 import re
@@ -19,6 +20,39 @@ router = APIRouter()
 
 _PREVIEW_INTERNAL = "预览生成失败，请稍后重试"
 _NOT_FOUND = {"error": "预览不存在"}
+
+
+def _parse_per_page(raw: str | None) -> dict[str, dict[str, Any]]:
+    """解析 JSON 逐页设置；页码/rotate/scale 非法则丢弃该项，不报错。
+
+    只接受对象形式，键为 1-based 页码字符串，值为 {rotate, scale, fit_to_page}
+    的子集；每个字段单独校验，整项无有效字段时忽略。
+    """
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, value in data.items():
+        if not isinstance(key, str) or not key.strip().isdigit():
+            continue
+        page = int(key.strip())
+        if page < 1 or not isinstance(value, dict):
+            continue
+        entry: dict[str, Any] = {}
+        if "rotate" in value and conversion.valid_rotate(value["rotate"]):
+            entry["rotate"] = conversion.coerce_rotate(value["rotate"])
+        if "scale" in value and conversion.valid_scale(value["scale"]):
+            entry["scale"] = conversion.coerce_scale(value["scale"])
+        if "fit_to_page" in value:
+            entry["fit_to_page"] = bool(value["fit_to_page"])
+        if entry:
+            out[str(page)] = entry
+    return out
 
 
 @router.get("/api/preview/{token}/{name}")
@@ -46,9 +80,12 @@ async def submit_preview(request: Request) -> dict[str, Any]:
             raise JobError("没有收到文件")
         # fit_to_page 是新字段名，fit 为旧字段名，两者兼容
         fit_on = fields.get("fit_to_page", fields.get("fit")) in ("1", "true", "on")
+        per_page = _parse_per_page(fields.get("per_page"))
+        scale = conversion.coerce_scale(fields.get("scale"))
         meta = {
             "paper": fields.get("paper") if fields.get("paper") in PAPERS else "A4",
             "fit": fit_on,
+            "scale": scale,
             "pages": conversion.parse_pages(fields.get("pages")),
         }
         record_fields = dict(
@@ -57,6 +94,7 @@ async def submit_preview(request: Request) -> dict[str, Any]:
             job_id=(fields.get("job_id") or "").strip(),
             scale=(fields.get("scale") or "").strip(),
             fit_to_page="1" if fit_on else "0",
+            per_page=(fields.get("per_page") or "").strip(),
         )
         # rotate: 仅接受 0/90/180/270，非法值归零
         try:
@@ -65,7 +103,8 @@ async def submit_preview(request: Request) -> dict[str, Any]:
             rotate = 0
         if rotate not in (0, 90, 180, 270):
             rotate = 0
-        info = await run_in_threadpool(preview.build_preview, files, meta, rotate)
+        info = await run_in_threadpool(preview.build_preview, files, meta, rotate,
+                                       per_page)
         view = await run_in_threadpool(jobs.submit_preview_job, record_fields,
                                        files, deps.client_ip(request))
     except JobError:
