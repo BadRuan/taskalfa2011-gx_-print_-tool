@@ -629,15 +629,18 @@ class RecordLifecycleTests(unittest.TestCase):
         os.makedirs(pdir, exist_ok=True)
         with open(os.path.join(pdir, "job.pdf"), "wb") as f:
             f.write(b"%PDF-1.4\n")
+        per_page = {"2": {"rotate": 90, "scale": 80, "fit_to_page": False}}
         with open(os.path.join(pdir, "meta.json"), "w", encoding="utf-8") as f:
             json.dump({"name": "batch.pdf", "size": len(self.files[0][1]),
-                       "paper": "A3"}, f)
+                       "paper": "A3", "per_page": per_page}, f)
         self.addCleanup(shutil.rmtree, pdir, True)
 
         job = jobs.submit_print({"job_id": v["job_id"], "token": token}, [],
                                 "10.0.0.1")
         self.assertEqual(job["id"], v["job_id"])
         self.assertEqual(job["status"], "pending")
+        # 逐页预览设置随打印任务透传，保证所见即所打
+        self.assertEqual(job["per_page"], per_page)
         with jobs._lock:
             self.assertIn(v["job_id"], jobs._queue)
 

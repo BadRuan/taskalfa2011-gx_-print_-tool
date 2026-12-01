@@ -118,6 +118,9 @@ def _worker() -> None:
                 "rotate": job.get("rotate", 0),
                 "pages": conversion.resolve_pages(pdf, job.get("pages")),
                 "title": job["name"],
+                # 逐页设置随预览 meta 落到 job，打印时透传给渲染层，保证所见即所打。
+                # 旧记录无此键时为空 dict，pdf_to_raster 自动回退全局旋转路径。
+                "per_page": job.get("per_page") or {},
             }
             raster = os.path.join(workdir, "page.raster")
             kpsl = os.path.join(workdir, "job.kpsl")
@@ -317,6 +320,7 @@ def submit_print(
         rotate = 0
     name = os.path.basename(files[0][0])[:80] if files else ""
     size = sum(len(p) for _, p in files)
+    per_page: dict[str, Any] = {}  # 逐页覆盖参数（预览 token 路径从 meta 读取）
     if token:
         if not re.match(r"^[0-9a-f]{8,32}$", token):
             raise JobError("预览标识不合法")
@@ -343,6 +347,11 @@ def submit_print(
                     if isinstance(mp, list) and len(mp) == 2
                     else None
                 )
+            # 逐页覆盖参数是预览时写入 meta 的权威设置，随打印任务透传给渲染层，
+            # 保证「预览看到的每页旋转/缩放」与「实际打印」一致。
+            pp = meta.get("per_page")
+            if isinstance(pp, dict):
+                per_page = pp
         except Exception:
             pass
         name = name or "打印预览.pdf"
@@ -359,6 +368,7 @@ def submit_print(
         "fit": fit,
         "rotate": rotate,
         "pages": pages,
+        "per_page": per_page,
         "status": "pending",
         "message": "排队中",
         "client_ip": ip,
