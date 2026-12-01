@@ -13,7 +13,7 @@ import unittest
 
 from app import config
 from app.errors import JobError
-from app.services import conversion, jobs, printer
+from app.services import conversion, db, jobs, printer
 from app.services.preview import PREVIEW_DIR, build_preview
 
 try:
@@ -23,6 +23,17 @@ except ImportError:   # 环境豁免：宿主装不上 starlette 时 deps 测试
 
 if Request is not None:
     from app.deps import client_ip, read_upload
+
+
+def _delete_db_jobs(*ids: str) -> None:
+    """测试清理：按 id 删除 SQLite 记录（测试库位于临时目录）。"""
+    conn = db._conn()
+    try:
+        for jid in ids:
+            conn.execute("DELETE FROM jobs WHERE id = ?", (jid,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _block(tag, body_dwords):
@@ -302,13 +313,36 @@ class SanitizeMsgTests(unittest.TestCase):
     def test_english_replaced_by_status_default(self):
         self.assertEqual(jobs.sanitize_msg("error", "convert failed: source file"),
                          "发送失败：打印机未响应或未就绪")
-        self.assertEqual(jobs.sanitize_msg("done", "filter exit 3"), "已发送到打印机")
+        self.assertEqual(jobs.sanitize_msg("done", "filter exit 3"), "已打印到打印机")
 
     def test_empty_uses_default(self):
         # 现状：空消息只映射 done，其余状态落到「处理中…」
-        self.assertEqual(jobs.sanitize_msg("done", ""), "已发送到打印机")
+        self.assertEqual(jobs.sanitize_msg("done", ""), "已打印到打印机")
         self.assertEqual(jobs.sanitize_msg("pending", ""), "处理中…")
         self.assertEqual(jobs.sanitize_msg("unknown", None), "处理中…")
+
+
+class RecordStatusTests(unittest.TestCase):
+    """记录状态语义：unprinted/done 新文案 + 旧「已发送」读取归一化。"""
+
+    def test_status_text_new_labels(self):
+        self.assertEqual(jobs.STATUS_TEXT["unprinted"], "未打印")
+        self.assertEqual(jobs.STATUS_TEXT["done"], "已打印")
+
+    def test_sanitize_done_default_uses_new_text(self):
+        self.assertIn("已打印", jobs.sanitize_msg("done", None))
+
+    def test_job_view_unprinted_status_text(self):
+        view = jobs.job_view({"status": "unprinted", "paper": "A4"})
+        self.assertEqual(view["status_text"], "未打印")
+
+    def test_job_view_normalizes_legacy_sent_message(self):
+        view = jobs.job_view({"status": "done", "message": "已发送"})
+        self.assertEqual(view["message"], "已打印")
+
+    def test_job_view_paper_text_is_paper_only(self):
+        view = jobs.job_view({"status": "done", "paper": "A3", "dpi": 300})
+        self.assertEqual(view["paper_text"], "A3")
 
 
 class FmtTsTests(unittest.TestCase):
@@ -410,21 +444,24 @@ class CopiesTests(unittest.TestCase):
 class CleanupTests(unittest.TestCase):
     def test_cleanup_removes_expired_done_jobs(self):
         old_id, keep_id = "deadbeef", "cafebabe"
-        with jobs._lock:
-            jobs._jobs[old_id] = {"id": old_id, "status": "done",
-                                  "created_ts": time.time() - 8 * 86400}
-            jobs._jobs[keep_id] = {"id": keep_id, "status": "done",
-                                   "created_ts": time.time()}
+        old = {"id": old_id, "status": "done",
+               "created_ts": time.time() - (config.KEEP_DAYS + 1) * 86400}
+        keep = {"id": keep_id, "status": "done", "created_ts": time.time()}
+        for job in (old, keep):
+            db.save_job(job)                    # 清理器读 SQLite，必须落库
+            with jobs._lock:
+                jobs._jobs[job["id"]] = job
         os.makedirs(os.path.join(jobs.JOBS_DIR, old_id), exist_ok=True)
         try:
             jobs._cleanup()                     # 加锁执行，不与 worker 抢 _jobs
             with jobs._lock:
-                self.assertNotIn(old_id, jobs._jobs)
-                self.assertIn(keep_id, jobs._jobs)   # 未过期的保留
+                self.assertIn(old_id, jobs._jobs)    # 记录永久保留，只回收文件
+                self.assertIn(keep_id, jobs._jobs)
         finally:
             with jobs._lock:
                 jobs._jobs.pop(keep_id, None)
                 jobs._jobs.pop(old_id, None)
+            _delete_db_jobs(old_id, keep_id)
 
     def test_cleanup_keeps_active_jobs(self):
         jid = "abcdef01"
@@ -438,6 +475,171 @@ class CleanupTests(unittest.TestCase):
         finally:
             with jobs._lock:
                 jobs._jobs.pop(jid, None)
+
+
+class ExpiredIdsTests(unittest.TestCase):
+    """留存语义：expired_job_ids 只挑过期 id，DB 行永不删除。"""
+
+    def _seed(self, jid: str, status: str, *, created_ts: float | None = None,
+              finished_ts: float | None = None) -> None:
+        now = time.time()
+        job = {
+            "id": jid,
+            "status": status,
+            "created_ts": now if created_ts is None else created_ts,
+            "finished_ts": finished_ts,
+        }
+        db.save_job(job)
+        with jobs._lock:
+            jobs._jobs[jid] = job
+        self.addCleanup(self._remove, jid)
+
+    @staticmethod
+    def _remove(jid: str) -> None:
+        with jobs._lock:
+            jobs._jobs.pop(jid, None)
+        _delete_db_jobs(jid)
+        shutil.rmtree(os.path.join(jobs.JOBS_DIR, jid), ignore_errors=True)
+
+    def test_expired_job_ids_uses_per_status_timestamp(self):
+        old = time.time() - (config.KEEP_DAYS + 1) * 86400
+        now = time.time()
+        self._seed("exp-done", "done", created_ts=old, finished_ts=old)
+        self._seed("exp-error", "error", created_ts=old, finished_ts=old)
+        self._seed("exp-unprinted", "unprinted", created_ts=old)
+        self._seed("fresh-done", "done", created_ts=old, finished_ts=now)
+        self._seed("fresh-unprinted", "unprinted", created_ts=now)
+        self._seed("active-pending", "pending", created_ts=old)
+        self._seed("active-printing", "printing", created_ts=old)
+
+        ids = db.expired_job_ids()
+        self.assertEqual(set(ids), {"exp-done", "exp-error", "exp-unprinted"})
+
+    def test_expired_job_ids_does_not_delete_rows(self):
+        old = time.time() - (config.KEEP_DAYS + 1) * 86400
+        self._seed("keep-row", "done", created_ts=old, finished_ts=old)
+
+        self.assertIn("keep-row", db.expired_job_ids())
+        self.assertIn("keep-row", [j["id"] for j in db.load_all_jobs()])
+
+    def test_cleanup_recycles_files_but_keeps_record(self):
+        old = time.time() - (config.KEEP_DAYS + 1) * 86400
+        self._seed("cleanup-row", "done", created_ts=old, finished_ts=old)
+        folder = os.path.join(jobs.JOBS_DIR, "cleanup-row")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "job.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4\n")
+
+        jobs._cleanup()
+        self.assertFalse(os.path.exists(folder))
+        self.assertIn("cleanup-row", [j["id"] for j in db.load_all_jobs()])
+        with jobs._lock:
+            self.assertIn("cleanup-row", jobs._jobs)
+
+
+class RecordLifecycleTests(unittest.TestCase):
+    """预览即建 unprinted 记录、job_id 幂等复用、二次打印守卫。"""
+
+    def setUp(self) -> None:
+        self.files = [("batch.pdf", b"%PDF-1.4\npreview job\n")]
+
+    @staticmethod
+    def _fields(**overrides: object) -> dict[str, str]:
+        fields = {"paper": "A3", "fit": "1", "rotate": "90",
+                  "pages": "1-2", "copies": "2", "duplex": "long"}
+        fields.update(overrides)
+        return fields
+
+    @staticmethod
+    def _remove(jid: str) -> None:
+        with jobs._lock:
+            jobs._jobs.pop(jid, None)
+            while jid in jobs._queue:
+                jobs._queue.remove(jid)
+        _delete_db_jobs(jid)
+        shutil.rmtree(os.path.join(jobs.JOBS_DIR, jid), ignore_errors=True)
+
+    def _submit(self, **overrides: object) -> dict:
+        view = jobs.submit_preview_job(self._fields(**overrides), self.files,
+                                       "10.0.0.1")
+        self.addCleanup(self._remove, view["job_id"])
+        return view
+
+    def test_submit_preview_job_creates_unprinted_record_and_copies_files(self):
+        view = self._submit()
+        self.assertEqual(view["status"], "unprinted")
+        self.assertEqual(view["status_text"], "未打印")
+        self.assertEqual(view["paper"], "A3")
+        self.assertEqual(view["name"], "batch.pdf")
+        jid = view["job_id"]
+        self.assertTrue(os.path.isfile(os.path.join(jobs.JOBS_DIR, jid, "batch.pdf")))
+        self.assertIn(jid, [j["id"] for j in db.load_all_jobs()])
+
+    def test_submit_preview_job_reuses_record_on_parameter_change(self):
+        v1 = self._submit()
+        v2 = self._submit(job_id=v1["job_id"], paper="A4", rotate="0")
+        self.assertEqual(v2["job_id"], v1["job_id"])
+        self.assertEqual(v2["paper"], "A4")
+        self.assertEqual(v2["rotate"], 0)
+        ids = [j["id"] for j in jobs.list_jobs() if j["name"] == "batch.pdf"]
+        self.assertEqual(ids.count(v1["job_id"]), 1)
+
+    def test_submit_preview_job_creates_new_record_on_signature_change(self):
+        v1 = self._submit()
+        other = [("other.pdf", b"%PDF-1.4\nanother file entirely")]
+        view = jobs.submit_preview_job(self._fields(job_id=v1["job_id"]), other,
+                                       "10.0.0.1")
+        self.addCleanup(self._remove, view["job_id"])
+        self.assertNotEqual(view["job_id"], v1["job_id"])
+
+    def test_submit_print_rejects_finished_or_active_records(self):
+        for status in ("done", "pending", "printing"):
+            jid = "guard-" + status
+            record = {"id": jid, "status": status, "created_ts": time.time()}
+            db.save_job(record)
+            with jobs._lock:
+                jobs._jobs[jid] = record
+            self.addCleanup(self._remove, jid)
+            with self.assertRaises(JobError, msg=status):
+                jobs.submit_print({"job_id": jid}, [("x.pdf", b"%PDF")], "10.0.0.1")
+
+    def test_submit_print_allows_retry_of_error_record(self):
+        jid = "guard-error-retry"
+        record = {"id": jid, "status": "error", "message": "发送失败",
+                  "created_ts": time.time(), "finished_ts": time.time()}
+        db.save_job(record)
+        with jobs._lock:
+            jobs._jobs[jid] = record
+        self.addCleanup(self._remove, jid)
+        job = jobs.submit_print({"job_id": jid}, [("x.pdf", b"%PDF")], "10.0.0.1")
+        self.assertEqual(job["id"], jid)
+        self.assertEqual(job["status"], "pending")
+        self.assertIsNone(job["finished_ts"])
+
+    def test_submit_print_rejects_unknown_job_id(self):
+        with self.assertRaises(JobError):
+            jobs.submit_print({"job_id": "not-exist"}, [("x.pdf", b"%PDF")],
+                              "10.0.0.1")
+
+    def test_submit_print_reuses_unprinted_record(self):
+        from app.services.preview import PREVIEW_DIR
+        v = self._submit()
+        token = "abcd1234"
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "job.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4\n")
+        with open(os.path.join(pdir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "batch.pdf", "size": len(self.files[0][1]),
+                       "paper": "A3"}, f)
+        self.addCleanup(shutil.rmtree, pdir, True)
+
+        job = jobs.submit_print({"job_id": v["job_id"], "token": token}, [],
+                                "10.0.0.1")
+        self.assertEqual(job["id"], v["job_id"])
+        self.assertEqual(job["status"], "pending")
+        with jobs._lock:
+            self.assertIn(v["job_id"], jobs._queue)
 
 
 class SkipUnlessTools(unittest.TestCase):

@@ -11,7 +11,7 @@ WEB_PORT: int = int(os.environ.get("WEB_PORT", "8080"))
 DATA_DIR: str = os.environ.get("DATA_DIR", "/data")
 FILTER: str = os.environ.get("KPSL_FILTER", "/app/rastertokpsl_A3")
 SNMP_COMMUNITY: str = os.environ.get("SNMP_COMMUNITY", "public")
-KEEP_DAYS: int = 7
+KEEP_DAYS: int = int(os.environ.get("KEEP_DAYS", "30"))
 MAX_UPLOAD: int = 300 * 1024 * 1024
 # POST 并发上限：单个上传最多吃 300MB 内存 + 一次转换，ThreadingHTTPServer
 # 默认无界接客，几个大文件同时传就可能把宿主内存打爆 → 超限直接 503。

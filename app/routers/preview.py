@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse, Response
 from app import deps
 from app.config import PAPERS
 from app.errors import JobError
-from app.services import conversion, preview
+from app.services import conversion, jobs, preview
 
 router = APIRouter()
 
@@ -44,11 +44,20 @@ async def submit_preview(request: Request) -> dict[str, Any]:
         fields, files = await deps.read_upload(request)
         if not files:
             raise JobError("没有收到文件")
+        # fit_to_page 是新字段名，fit 为旧字段名，两者兼容
+        fit_on = fields.get("fit_to_page", fields.get("fit")) in ("1", "true", "on")
         meta = {
             "paper": fields.get("paper") if fields.get("paper") in PAPERS else "A4",
-            "fit": fields.get("fit") in ("1", "true", "on"),
+            "fit": fit_on,
             "pages": conversion.parse_pages(fields.get("pages")),
         }
+        record_fields = dict(
+            fields,
+            fit="1" if fit_on else "0",
+            job_id=(fields.get("job_id") or "").strip(),
+            scale=(fields.get("scale") or "").strip(),
+            fit_to_page="1" if fit_on else "0",
+        )
         # rotate: 仅接受 0/90/180/270，非法值归零
         try:
             rotate = int(fields.get("rotate", 0))
@@ -57,9 +66,11 @@ async def submit_preview(request: Request) -> dict[str, Any]:
         if rotate not in (0, 90, 180, 270):
             rotate = 0
         info = await run_in_threadpool(preview.build_preview, files, meta, rotate)
+        view = await run_in_threadpool(jobs.submit_preview_job, record_fields,
+                                       files, deps.client_ip(request))
     except JobError:
         raise                      # → 400 / 413 全局处理器（错误体 {"error": ...}）
     except Exception:
         logging.exception("生成预览异常")
         raise HTTPException(500, _PREVIEW_INTERNAL)
-    return info
+    return {**info, "job_id": view["job_id"]}

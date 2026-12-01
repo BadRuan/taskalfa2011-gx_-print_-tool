@@ -58,10 +58,10 @@ def _save(job: dict[str, Any]) -> None:
 
 
 def _cleanup() -> None:
+    """回收过期记录的原始文件；DB 行和内存索引永久保留（历史不删）。"""
     with _lock:
-        expired_ids = db.delete_expired(KEEP_DAYS)
+        expired_ids = db.expired_job_ids(KEEP_DAYS)
         for jid in expired_ids:
-            _jobs.pop(jid, None)
             shutil.rmtree(os.path.join(JOBS_DIR, jid), ignore_errors=True)
     # lazy import（裁定①）：preview 顶层依赖 jobs，顶层互 import 会成环，函数级破环。
     from app.services.preview import purge_previews
@@ -225,9 +225,10 @@ showpage
 
 
 STATUS_TEXT = {
+    "unprinted": "未打印",
     "pending": "排队中",
     "printing": "处理中",
-    "done": "已发送",
+    "done": "已打印",
     "error": "失败",
 }
 
@@ -235,22 +236,22 @@ DUPLEX_TEXT = {"off": "单面", "long": "双面·长边", "short": "双面·短�
 
 
 def sanitize_msg(status: str | None, message: str | None) -> str:
-    """保证页面上的“说明”只出现简体中文。
+    """保证页面上的“说明”只出现简体中文，并归一化旧「已发送」文案。
 
     只替换「整条不含中文」的英文消息（OS/过滤器噪声）；旧规则是「含 3+
     连续英文字母就整条换掉」，会把我们自己的中文错误（如「…不是有效的 PDF」）
-    也误伤成毫不相关的「打印机未响应」。
+    也误伤成毫不相关的「打印机未响应」。旧文案只在读取层归一化，DB 不动。
     """
     text = str(message or "").strip()
     if not text:
-        return {"done": "已发送到打印机"}.get(status, "处理中…")
+        return {"done": "已打印到打印机"}.get(status, "处理中…")
     if not re.search(r"[一-鿿]", text) and re.search(r"[A-Za-z]{3,}", text):
         return {
-            "done": "已发送到打印机",
+            "done": "已打印到打印机",
             "error": "发送失败：打印机未响应或未就绪",
             "pending": "排队中",
         }.get(status, "处理中…")
-    return text
+    return text.replace("已发送", "已打印")
 
 
 def job_view(job: dict) -> dict:
@@ -262,7 +263,7 @@ def job_view(job: dict) -> dict:
     out["created_text"] = fmt_ts(job.get("created_ts"))
     out["finished_text"] = fmt_ts(job.get("finished_ts"))
     out["print_text"] = out["finished_text"] or out["created_text"]
-    out["paper_text"] = "%s / %d dpi" % (job.get("paper", "A4"), job.get("dpi", 600))
+    out["paper_text"] = str(job.get("paper", "A4"))
     out["client_ip"] = job.get("client_ip") or "-"
     size = job.get("size") or 0
     out["size_text"] = ("%.1f KB" % (size / 1024.0)) if size < 1024 * 1024 else ("%.1f MB" % (size / 1048576.0))
@@ -294,6 +295,15 @@ def submit_print(
     token = (fields.get("token") or "").strip()
     if not files and not token:
         raise JobError("没有收到文件")
+    job_id = (fields.get("job_id") or "").strip()
+    if job_id:
+        with _lock:
+            existing = _jobs.get(job_id)
+        if existing is None:
+            raise JobError("记录不存在，请重新选择文件")
+        # 只让未打印记录进入打印流程；done/pending/printing 均为终态或已排队
+        if existing.get("status") not in ("unprinted", "error"):
+            raise JobError("该任务已提交或已完成，请勿重复打印")
     paper = fields.get("paper") if fields.get("paper") in PAPERS else "A4"
     fit = fields.get("fit") in ("1", "true", "on")
     pages = conversion.parse_pages(fields.get("pages"))
@@ -337,7 +347,7 @@ def submit_print(
             pass
         name = name or "打印预览.pdf"
     job = {
-        "id": uuid.uuid4().hex[:8],
+        "id": job_id or uuid.uuid4().hex[:8],
         "name": name or "未命名文件",
         "size": size,
         "copies": copies,
@@ -352,7 +362,8 @@ def submit_print(
         "status": "pending",
         "message": "排队中",
         "client_ip": ip,
-        "created_ts": time.time(),
+        "created_ts": existing["created_ts"] if job_id else time.time(),
+        **({"finished_ts": None} if job_id else {}),
     }
     if token:
         src = os.path.join(PREVIEW_DIR, token, "job.pdf")
@@ -365,6 +376,78 @@ def submit_print(
     else:
         enqueue(job, files)
     return job
+
+
+def submit_preview_job(
+    fields: dict[str, str], files: list[tuple[str, bytes]], ip: str
+) -> dict[str, Any]:
+    """预览阶段即登记 unprinted 记录，返回记录视图（含 ``job_id``）。
+
+    带 ``fields['job_id']`` 且指向仍为 unprinted、文件签名（首文件名 + 总字节）
+    未变的记录时只更新几何参数并复用同一 id；否则新建记录。记录不进打印队列。
+    """
+    if not files:
+        raise JobError("没有收到文件")
+    name = os.path.basename(files[0][0])[:80]
+    size = sum(len(payload) for _, payload in files)
+    paper = fields.get("paper") if fields.get("paper") in PAPERS else "A4"
+    fit = fields.get("fit") in ("1", "true", "on")
+    pages = conversion.parse_pages(fields.get("pages"))
+    copies = conversion.parse_copies(fields.get("copies"))
+    try:
+        rotate = int(fields.get("rotate", 0))
+    except (ValueError, TypeError):
+        rotate = 0
+    if rotate not in (0, 90, 180, 270):
+        rotate = 0
+    duplex = (fields.get("duplex") if fields.get("duplex") in ("long", "short")
+              else "off")
+
+    job_id = (fields.get("job_id") or "").strip()
+    with _lock:
+        existing = _jobs.get(job_id) if job_id else None
+    if (existing is not None and existing.get("status") == "unprinted"
+            and existing.get("name") == name and existing.get("size") == size):
+        job = existing
+        job.update({"paper": paper, "fit": fit, "pages": pages, "copies": copies,
+                    "rotate": rotate, "duplex": duplex})
+        with _lock:
+            _save(job)
+    else:
+        job = {
+            "id": uuid.uuid4().hex[:8],
+            "name": name or "未命名文件",
+            "size": size,
+            "copies": copies,
+            "duplex": duplex,
+            "paper": paper,
+            "dpi": RASTER_DPI,
+            "fit": fit,
+            "rotate": rotate,
+            "pages": pages,
+            "status": "unprinted",
+            "message": "待打印",
+            "client_ip": ip,
+            "created_ts": time.time(),
+        }
+        workdir = os.path.join(JOBS_DIR, job["id"])
+        os.makedirs(workdir, exist_ok=True)
+        names = []
+        for i, (filename, payload) in enumerate(files):
+            safe = os.path.basename(filename) or ("upload%d.bin" % i)
+            while os.path.exists(os.path.join(workdir, safe)):
+                safe = "%d_%s" % (i, safe)
+            with open(os.path.join(workdir, safe), "wb") as f:
+                f.write(payload)
+            names.append(safe)
+        job["files"] = names
+        job["file"] = names[0] if names else ""
+        with _lock:
+            _jobs[job["id"]] = job
+            _save(job)
+    view = job_view(job)
+    view["job_id"] = job["id"]
+    return view
 
 
 def submit_test(ip: str) -> dict[str, Any]:

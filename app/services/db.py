@@ -200,23 +200,29 @@ def load_all_jobs() -> list[dict[str, Any]]:
         conn.close()
 
 
-def delete_expired(keep_days: int = KEEP_DAYS) -> list[str]:
-    """删除已完成/失败且超过 keep_days 的作业，返回被删 ID 列表。"""
+def expired_job_ids(keep_days: int = KEEP_DAYS) -> list[str]:
+    """返回原始文件需要回收的过期记录 id；不删除任何 DB 行。
+
+    终态（done/error）按 finished_ts 计龄，未打印按 created_ts 计龄；
+    pending/printing 正在处理，不回收。历史记录永久保留，只回收文件。
+    """
     cutoff = time.time() - keep_days * 86400
     conn = _conn()
     try:
         rows = conn.execute(
-            "SELECT id FROM jobs WHERE status IN ('done', 'error') AND created_ts < ?",
-            (cutoff,),
+            """SELECT id FROM jobs WHERE
+               (status IN ('done', 'error') AND COALESCE(finished_ts, created_ts) < ?)
+               OR (status = 'unprinted' AND created_ts < ?)""",
+            (cutoff, cutoff),
         ).fetchall()
         ids = [r["id"] for r in rows]
         if ids:
-            conn.execute(
-                "DELETE FROM jobs WHERE status IN ('done', 'error') AND created_ts < ?",
-                (cutoff,),
-            )
-            conn.commit()
-            log.info("delete_expired: 清理 %d 条过期作业", len(ids))
+            log.info("expired_job_ids: %d 条记录的文件可回收", len(ids))
         return ids
     finally:
         conn.close()
+
+
+def delete_expired(keep_days: int = KEEP_DAYS) -> list[str]:
+    """兼容别名：只返回过期 id，不再删除记录（历史永久保存）。"""
+    return expired_job_ids(keep_days)
