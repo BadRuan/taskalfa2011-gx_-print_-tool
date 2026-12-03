@@ -127,7 +127,9 @@ OCI 格式构建会**静默忽略 Dockerfile 的 HEALTHCHECK**（项目自述限
 | `print-web` | `tasklafa-print-web:latest` | `${WEB_PORT:-8088}:80` | nginx 托管前端静态文件 + 反代 `/api/` 到 `print-backend:8080` |
 
 反向代理（`print_vue/nginx.conf`）经 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`
-与 `X-Real-IP $remote_addr` 把**打印来源 IP** 正确传给后端（`jobs.json` 的 `client_ip` 记录的是真实局域网 IP）。
+与 `X-Real-IP $remote_addr` 兜底提供**打印来源 IP**；前端会先探测终端公网 IP 随表单上报
+（`client_ip` 字段），后端校验为合法 IPv4/IPv6 后记录，非法或缺失时回退到上述服务端来源 IP
+（见 `app/deps.py::reported_ip`）。
 
 只重建后端镜像并滚动更新：
 
