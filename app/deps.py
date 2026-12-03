@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """跨路由共享的 HTTP 依赖（FastAPI 依赖注入风格）：来源 IP、POST 并发信号量、multipart 提取。"""
+import ipaddress
 import threading
 from typing import Iterator
 
@@ -31,6 +32,22 @@ def client_ip(request: Request) -> str:
     if fwd:
         return fwd.split(",")[0].strip()
     return request.client.host if request.client else "-"
+
+
+def reported_ip(fields: dict[str, str], request: Request) -> str:
+    """取作业来源 IP：优先接受前端上报的 client_ip，非法值回退服务端来源 IP。
+
+    client_ip 是信任边界输入（随表单提交、存库展示），必须做形状校验：
+    仅接受 ipaddress 能解析的 IPv4/IPv6 字面量，超长（>45 字符）直接视为非法；
+    非法/缺失时回退 client_ip(request) 的 XFF 首跳 / 直连逻辑。
+    """
+    value = fields.get("client_ip", "").strip()
+    if value and len(value) <= 45:
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            pass
+    return client_ip(request)
 
 
 async def read_upload(request: Request) -> tuple[dict[str, str], list[tuple[str, bytes]]]:

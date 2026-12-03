@@ -22,7 +22,7 @@ except ImportError:   # 环境豁免：宿主装不上 starlette 时 deps 测试
     Request = None
 
 if Request is not None:
-    from app.deps import client_ip, read_upload
+    from app.deps import client_ip, read_upload, reported_ip
 
 
 def _delete_db_jobs(*ids: str) -> None:
@@ -259,6 +259,18 @@ class DepsTests(unittest.TestCase):
 
     def test_client_ip_unknown_client(self):
         self.assertEqual(client_ip(self._request(client=None)), "-")
+
+    def test_reported_ip_accepts_valid_ipv4(self):
+        req = self._request()
+        self.assertEqual(reported_ip({"client_ip": "8.8.8.8"}, req), "8.8.8.8")
+
+    def test_reported_ip_rejects_invalid_and_falls_back_to_xff(self):
+        req = self._request([("x-forwarded-for", "1.2.3.4, 10.0.0.1")])
+        self.assertEqual(reported_ip({"client_ip": "<script>bad</script>"}, req),
+                         "1.2.3.4")
+
+    def test_reported_ip_empty_falls_back_to_direct_client(self):
+        self.assertEqual(reported_ip({"client_ip": ""}, self._request()), "10.0.0.9")
 
     def test_read_upload_rejects_oversize(self):
         req = self._request(

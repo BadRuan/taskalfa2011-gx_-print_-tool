@@ -23,7 +23,7 @@ async def submit_print(request: Request) -> dict[str, Any]:
     try:
         fields, files = await deps.read_upload(request)
         job = await run_in_threadpool(
-            jobs.submit_print, fields, files, deps.client_ip(request)
+            jobs.submit_print, fields, files, deps.reported_ip(fields, request)
         )
     except JobError:
         raise                      # → 400 / 413 全局处理器（错误体 {"error": ...}）
@@ -37,8 +37,8 @@ async def submit_print(request: Request) -> dict[str, Any]:
 async def submit_test(request: Request) -> dict[str, Any]:
     """提交测试页作业，返回排队中的作业视图。"""
     try:
-        await deps.read_upload(request)   # 复用 body 长度校验（旧 do_POST 对所有 POST 先校验）
-        job = await run_in_threadpool(jobs.submit_test, deps.client_ip(request))
+        fields, _files = await deps.read_upload(request)   # 复用 body 长度校验（旧 do_POST 对所有 POST 先校验）
+        job = await run_in_threadpool(jobs.submit_test, deps.reported_ip(fields, request))
     except JobError:
         raise
     except Exception:

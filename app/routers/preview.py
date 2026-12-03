@@ -106,7 +106,7 @@ async def submit_preview(request: Request) -> dict[str, Any]:
         info = await run_in_threadpool(preview.build_preview, files, meta, rotate,
                                        per_page)
         view = await run_in_threadpool(jobs.submit_preview_job, record_fields,
-                                       files, deps.client_ip(request))
+                                       files, deps.reported_ip(record_fields, request))
     except JobError:
         raise                      # → 400 / 413 全局处理器（错误体 {"error": ...}）
     except Exception:
