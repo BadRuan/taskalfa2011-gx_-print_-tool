@@ -78,10 +78,19 @@ COPY --chmod=755 app /app/app
 COPY --chmod=755 rastertokpsl_A3 /app/rastertokpsl_A3
 
 # 公文字体 + Windows 字体名别名：fc-cache 在构建期生成缓存，运行期零开销。
-# 字体文件统一小写 .ttf（源目录里的 .TTF 已重命名），新增字体时保持该约定。
-COPY fonts/*.ttf /usr/share/fonts/ziti/
+# COPY 整个 fonts/（.ttf + 69-ziti.conf；README 被 .dockerignore 的 *.md 排除），
+# 避免 *.ttf 通配静默漏掉未来的 .otf/.ttc/.TTF。
+COPY fonts/ /usr/share/fonts/ziti/
 COPY fonts/69-ziti.conf /etc/fonts/conf.d/69-ziti.conf
-RUN fc-cache -f >/dev/null && fc-cache -f /usr/share/fonts/ziti >/dev/null
+# 构建期硬断言：别名目标族名不存在就让 build 失败（Fedora 改包名/字体漏装时
+# 不静默上线，否则公文又会回退成 Noto Sans 而测试全绿）。fc-match 的字符串
+# 参数会按 Name-Style 解析（连字符被当 style 分隔），必须用 :family= 显式语法。
+RUN fc-cache -f >/dev/null \
+    && for fam in 'Noto Serif CJK SC' 'Noto Sans CJK SC' 'KaiTi_GB2312' \
+                  'FangSong_GB2312' 'FZHei-B01' 'FZXiaoBiaoSong-B05S'; do \
+         fc-match -f '%{family[0]}\n' ":family=$fam" | grep -qx "$fam" \
+           || { echo "缺失字体族: $fam"; exit 1; }; \
+       done
 
 # 兜底目录；真实数据来自挂载卷，镜像内不存放任何业务数据
 RUN mkdir -p /data/jobs

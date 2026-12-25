@@ -212,6 +212,7 @@ cd ~/Documents/print_server && podman-compose up -d
 |---|---|
 | `podman start` 报 `getxattr …/data: no such file or directory` | 挂载源目录被移动/删除 → 把数据放回原路径，或改 `docker-compose.yml` 的挂载路径，然后 `podman-compose up -d` 重建容器 |
 | `PermissionError: '/data/jobs'` | SELinux 拦截 → 挂载少了 `:Z`，重建容器 |
+| 上传 docx 字体仍不对（升级到老镜像之前的部署后） | `/data/.lo` 是加字体前创建的 LibreOffice 用户配置，缓存了旧字体列表 → `rm -rf /data/.lo` 后 `podman-compose up -d` 重启容器 |
 | 页面打不开 8088 | 容器没起来（`podman-compose ps`）/ 防火墙没放行 8088 / `WEB_PORT` 与映射端口不一致 |
 | 状态卡显示打印机离线 | `PRINTER_IP` 是否正确、9100/161 出向是否通、打印机是否休眠或无纸 |
 | 构建时拉不到基础镜像 / dnf 源 404 | 本环境 `docker.io` 不可达，基础镜像走 `quay.io` 与 `docker.1ms.run`（Dockerfile 已写）；dnf 源是 USTC，若再 404 先 `curl` 验证 repomd.xml 真实路径再改 sed |
@@ -247,7 +248,7 @@ cd ~/Documents/print_server && podman-compose up -d
 | GET | `/api/health` | `{"ok": true}` |
 | GET | `/api/state` | 打印机状态 + 最近作业列表 |
 | GET | `/api/jobs` | 全量打印记录（前端「打印历史」页用） |
-| POST | `/api/preview` | multipart：`file`(可多个) / `paper` / `fit` / `pages`（如 `1-4`）→ 预览 token + 每页 PNG 地址；页码范围格式错 → 400 |
+| POST | `/api/preview` | multipart：`files`(可多个) / `paper` / `fit`或`fit_to_page` / `pages`（如 `1-4`）/ `rotate`(0/90/180/270) / `scale`(百分数) / `per_page`(逐页 JSON) / `job_id`(复用预览建档记录) / `client_ip`(前端上报终端公网 IP) → 预览 token + 每页 PNG 地址；页码范围格式错 → 400 |
 | GET | `/api/preview/<token>/p<N>.png` | 预览图（灰度 PNG，120dpi，页号=文档真实页号） |
 | POST | `/api/print` | multipart：`token`（+ 可选 `job_id` 复用预览记录）或 `file` + `copies`/`duplex`/`paper`/`pages`/`fit` → 400 字段不合法（份数、页码范围、`job_id` 不存在/已打印）；413 超限；503 并发满 |
 | POST | `/api/test` | 打印内置测试页 |
@@ -262,8 +263,8 @@ cd ~/Documents/print_server && podman-compose up -d
 # 宿主（只要 python3；gs / pdfinfo / libreoffice 相关用例自动 skip）
 python3 -m unittest discover
 
-# 容器内全量（镜像里工具齐全，59 个用例全部真跑）
-podman run --rm --entrypoint bash -v "$PWD/tests:/app/tests:Z" taskalfa-print:latest \
+# 容器内全量（镜像里工具齐全，123 个用例全部真跑）
+podman run --rm --entrypoint bash -v "$PWD/tests:/app/tests:Z" tasklafa-print-backend:latest \
   -c 'python3 -m unittest discover -s /app/tests -t /app -v'
 
 # 离线端到端：容器内单测 + xlsx/pptx/pdf 上传打印全链路，

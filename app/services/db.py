@@ -279,3 +279,17 @@ def expired_job_ids(keep_days: int = KEEP_DAYS) -> list[str]:
 def delete_expired(keep_days: int = KEEP_DAYS) -> list[str]:
     """兼容别名：只返回过期 id，不再删除记录（历史永久保存）。"""
     return expired_job_ids(keep_days)
+
+
+def delete_job(job_id: str) -> None:
+    """删除单条记录行（仅供预览建档回滚；正常历史永不删行）。
+
+    与 delete_expired 的「只回收文件、保留行」语义不同：这里连行一起删，
+    调用方必须自己保证只传该删的 id（jobs.discard_preview_record 只传 unprinted）。
+    """
+    conn = _conn()
+    try:
+        conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+        conn.commit()
+    finally:
+        conn.close()

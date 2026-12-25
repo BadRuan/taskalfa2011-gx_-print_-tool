@@ -158,6 +158,21 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("没有收到文件", r.text)
 
+    def test_preview_failure_rolls_back_unprinted_record(self):
+        """回归：渲染失败（坏 PDF）时并行建档的记录必须回滚。
+
+        gather 并行后建档线程会先落盘一条 unprinted；不回滚则用户拿到 400
+        而历史里永久多一条幽灵记录，重试还会再建一条。
+        """
+        before = [j["id"] for j in jobs.db.load_all_jobs()]
+        r = self._post("/api/preview", {}, {"file": ("t.pdf", b"%PDF-1.4 garbage, not a pdf")})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("文件已损坏", r.text)
+        with jobs._lock:
+            self.assertEqual(jobs._jobs, {})
+        # 库行不增不减（其他用例的残留行与本断言无关）
+        self.assertEqual([j["id"] for j in jobs.db.load_all_jobs()], before)
+
     def test_print_without_file_400(self):
         r = self._post("/api/print", {}, {})
         self.assertEqual(r.status_code, 400)

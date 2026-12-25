@@ -41,9 +41,12 @@ def _preview_gs_cmd(pdf: str, out_pattern: str, first: int, last: int,
                     scale: int | float) -> list[str]:
     """组装一段 gs 预览命令：渲染 [first, last] 页到 out_pattern。
 
-    几何与正式打印完全一致：纸张盒恒定，rotate/scale 走 BeginPage 变换（裁定13），
-    90/270 按 min/max 缩小居中。out_pattern 含 %d 时 gs 按**输出序**从 1 编号
-    （-dFirstPage=5 时第一张是 %d=1，实测与逐页渲染字节一致），调用方负责改名。
+    几何遵循预览口径（裁定13）：纸张盒恒定，rotate/scale 走 BeginPage 变换，
+    90/270 按 min/max 缩小居中；与打印链路 per_page 非空时的 _render_page 同源。
+    已知分歧：打印链路全局 rotate/scale 的老分支（交换设备盒）与本变换不同几何，
+    单独工作项跟踪，见 CHANGELOG。
+    out_pattern 含 %d 时 gs 按**输出序**从 1 编号（-dFirstPage=5 时第一张是
+    %d=1，实测与逐页渲染字节一致），调用方负责改名。
     """
     w, h, ps = conversion.page_transform(paper, rotate, scale)
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pnggray",
@@ -106,8 +109,12 @@ def render_preview_pages(pdf: str, workdir: str, first: int, end: int, paper: st
         conversion._run(_preview_gs_cmd(pdf, pattern, run_start, run_end,
                                         paper, fit, rotate, scale))
         for offset, abs_page in enumerate(range(run_start, run_end + 1), start=1):
-            os.replace(pattern % offset,
-                       os.path.join(workdir, "p%d.png" % abs_page))
+            tmp = pattern % offset
+            if not os.path.isfile(tmp):
+                # gs 版本若改 %d 编号语义（按文档页而非输出序），这里会缺文件；
+                # 宁可中文 400 也不要裸 FileNotFoundError → 500
+                raise JobError("预览生成失败，请稍后重试")
+            os.replace(tmp, os.path.join(workdir, "p%d.png" % abs_page))
 
 
 def build_preview(upload_parts: list[tuple[str, bytes]],

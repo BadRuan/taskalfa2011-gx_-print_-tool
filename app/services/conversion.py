@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import zipfile
 from typing import Any
 
@@ -38,6 +39,11 @@ from app.errors import JobError
 # 上限见 config.MAX_IMAGE_PIXELS（A3@600dpi 约 3400 万像素，留了近 6 倍余量）。
 if HAVE_PIL:
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+# LibreOffice 同一个 UserInstallation 目录不允许多个 soffice 进程并发（第二个
+# 静默不产出 PDF，to_pdf 会误报「文档转换失败」）。预热线程与用户转换、
+# 并发上传之间必须串行；锁粒度只包 LO 调用，gs/Pillow 不受影响。
+_lo_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- conversion
@@ -110,9 +116,10 @@ def to_pdf(src: str, outdir: str) -> str:
     out = os.path.join(outdir, "conv.pdf")
     prof = "file://" + os.path.join(DATA_DIR, ".lo")
     try:
-        _run(["libreoffice", "--headless", "--norestore",
-              "-env:UserInstallation=" + prof,
-              "--convert-to", "pdf", "--outdir", outdir, src], timeout=600)
+        with _lo_lock:
+            _run(["libreoffice", "--headless", "--norestore",
+                  "-env:UserInstallation=" + prof,
+                  "--convert-to", "pdf", "--outdir", outdir, src], timeout=600)
     except Exception:
         logging.exception("libreoffice 转换异常")  # 真实原因进容器日志
         # 容错：libreoffice 偶发非零退出但仍可能已产出 PDF，先看产物再定
@@ -140,6 +147,10 @@ def prewarm_libreoffice() -> None:
     if _prewarmed or not shutil.which("libreoffice"):
         return
     _prewarmed = True
+    # 非阻塞：用户转换在跑就不预热（预热是纯优化，绝不让请求排队等它）
+    if not _lo_lock.acquire(blocking=False):
+        logging.info("已有 LibreOffice 转换在跑，跳过预热")
+        return
     tmpdir = tempfile.mkdtemp(prefix="lo-prewarm-")
     try:
         docx = os.path.join(tmpdir, "warm.docx")
@@ -169,6 +180,7 @@ def prewarm_libreoffice() -> None:
         logging.info("LibreOffice 预热失败（不影响服务，首次转换会慢几秒）",
                      exc_info=True)
     finally:
+        _lo_lock.release()
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 

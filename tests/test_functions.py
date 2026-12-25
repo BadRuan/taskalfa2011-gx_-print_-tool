@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""纯函数特征测试（不依赖 gs/pdfinfo/libreoffice，宿主可跑）。"""
+"""纯函数特征测试（宿主可跑；gs/pdfinfo/libreoffice 相关用例在无工具环境自动 skip，
+CI 与后端镜像内全量真跑）。"""
 import asyncio
 import contextlib
 import io
@@ -1064,6 +1065,44 @@ class PreviewBatchTests(unittest.TestCase):
                         open(os.path.join(pdir, "p%d.png" % page), "rb") as f2:
                     self.assertEqual(f1.read(), f2.read(), "第 %d 页批量与逐页不一致" % page)
 
+    def test_build_preview_batch_run_start_gt_1(self):
+        """pages=(2,3) 时批量段 run_start=2：%d 按输出序编号，改名必须对齐绝对页号。
+
+        gs 若改成按文档页编号，这里会缺文件报中文 400（而不是裸 500）；
+        旧测试全部从第 1 页起批，盖不住这个分支。
+        """
+        payload = self._three_page_pdf()
+        info = build_preview([("t.pdf", payload)],
+                             {"paper": "A4", "fit": True, "pages": (2, 3)})
+        self.assertEqual(info["range"], [2, 3])
+        pdir = os.path.join(PREVIEW_DIR, info["token"])
+        self.assertEqual(sorted(n for n in os.listdir(pdir) if n.endswith(".png")),
+                         ["p2.png", "p3.png"])
+        with tempfile.TemporaryDirectory() as td:
+            for page in (2, 3):
+                ref = os.path.join(td, "ref%d.png" % page)
+                render_preview_page(os.path.join(pdir, "job.pdf"), ref, page,
+                                    "A4", True, 0, 100)
+                with open(ref, "rb") as f1, \
+                        open(os.path.join(pdir, "p%d.png" % page), "rb") as f2:
+                    self.assertEqual(f1.read(), f2.read(),
+                                     "第 %d 页批量与逐页不一致" % page)
+
+    def _three_page_pdf(self) -> bytes:
+        if not shutil.which("gs"):
+            self.skipTest("gs 不在宿主 PATH（容器里会跑）")
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            ps = os.path.join(td, "t.ps")
+            with open(ps, "w") as f:
+                for i in (1, 2, 3):
+                    f.write("/Helvetica 20 selectfont 72 700 moveto (Page %d) show showpage\n" % i)
+            out = os.path.join(td, "t.pdf")
+            subprocess.run(["gs", "-q", "-sDEVICE=pdfwrite", "-o", out, ps],
+                           check=True)
+            with open(out, "rb") as f:
+                return f.read()
+
     def test_build_preview_per_page_override_batches(self):
         """第 2 页单独旋转：分段渲染后两页都存在，且旋转页与不旋转时不同。"""
         if not (shutil.which("gs") and shutil.which("pdfinfo")):
@@ -1093,14 +1132,28 @@ class PrewarmTests(unittest.TestCase):
     """LibreOffice 预热：幂等、无 LO 环境直接返回、失败不抛异常。"""
 
     def test_prewarm_is_idempotent_and_safe(self):
-        original = conversion._prewarmed
+        """预热只真转一次：第二次调用必须不再发起 LO 转换（计数断言，非同义反复）。"""
+        calls = []
+        original_run = conversion._run
+        original_flag = conversion._prewarmed
+
+        def fake_run(cmd, timeout=600):
+            calls.append(cmd)
+            return b""
+
+        conversion._run = fake_run
         conversion._prewarmed = False
         try:
-            conversion.prewarm_libreoffice()   # 宿主无 LO 时秒回；CI 里真转一次
-            self.assertTrue(conversion._prewarmed or not shutil.which("libreoffice"))
-            conversion.prewarm_libreoffice()   # 第二次必须无操作（不抛、不重跑）
+            conversion.prewarm_libreoffice()
+            conversion.prewarm_libreoffice()
         finally:
-            conversion._prewarmed = original
+            conversion._run = original_run
+            conversion._prewarmed = original_flag
+        if shutil.which("libreoffice"):
+            self.assertEqual(len(calls), 1, "预热应且仅应转换一次")
+            self.assertIn("libreoffice", calls[0][0])
+        else:
+            self.assertEqual(calls, [], "无 LO 环境不应发起任何转换")
 
 
 class FontsConfTests(unittest.TestCase):
@@ -1111,20 +1164,29 @@ class FontsConfTests(unittest.TestCase):
 
     def test_conf_is_wellformed_and_has_key_aliases(self):
         import xml.etree.ElementTree as ET
-        tree = ET.parse(os.path.join(self.FONTS_DIR, "69-ziti.conf"))
-        text = ET.tostring(tree.getroot(), encoding="unicode")
-        # 关键别名：Windows 字体名 → 已装字体（缺失即「字体显示不准」回归）
+        root = ET.parse(os.path.join(self.FONTS_DIR, "69-ziti.conf")).getroot()
+        # 按 <alias> 元素断言「源名 → prefer 目标」配对，而不是全文子串
+        # （子串断言会被注释/无关 alias 骗过）
+        pairs = set()
+        for alias in root.findall("alias"):
+            src = alias.findtext("family")
+            for pref in alias.findall("prefer/family"):
+                pairs.add((src, pref.text))
         for pair in (("SimSun", "Noto Serif CJK SC"), ("宋体", "Noto Serif CJK SC"),
                      ("SimHei", "FZHei-B01"), ("KaiTi", "KaiTi_GB2312"),
                      ("FangSong", "FangSong_GB2312"),
                      ("Microsoft YaHei", "Noto Sans CJK SC")):
-            self.assertIn(pair[0], text)
-            self.assertIn(pair[1], text)
+            self.assertIn(pair, pairs)
 
     def test_font_files_are_trueType(self):
-        names = sorted(n for n in os.listdir(self.FONTS_DIR) if n.endswith(".ttf"))
-        self.assertGreaterEqual(len(names), 11, "公文字体数量不应减少")
-        for name in names:
+        names = sorted(os.listdir(self.FONTS_DIR))
+        ttf = [n for n in names if n.endswith(".ttf")]
+        self.assertGreaterEqual(len(ttf), 11, "公文字体数量不应减少")
+        # 目录里只允许 .ttf / 69-ziti.conf / README.md：Dockerfile 是整目录 COPY，
+        # 混进 .otf/.TTF 以外的东西会被静默装进镜像
+        self.assertEqual(sorted(set(names) - set(ttf)),
+                         ["69-ziti.conf", "README.md"])
+        for name in ttf:
             with open(os.path.join(self.FONTS_DIR, name), "rb") as f:
                 magic = f.read(4)
             self.assertIn(magic, (b"\x00\x01\x00\x00", b"true", b"OTTO", b"ttcf"),
@@ -1135,7 +1197,7 @@ class FontsConfTests(unittest.TestCase):
         root = os.path.dirname(self.FONTS_DIR)
         with open(os.path.join(root, "Dockerfile"), encoding="utf-8") as f:
             dockerfile = f.read()
-        self.assertIn("COPY fonts/*.ttf /usr/share/fonts/ziti/", dockerfile)
+        self.assertIn("COPY fonts/ /usr/share/fonts/ziti/", dockerfile)
         self.assertIn("/etc/fonts/conf.d/69-ziti.conf", dockerfile)
         self.assertIn("fc-cache", dockerfile)
         self.assertIn("google-noto-serif-cjk-fonts", dockerfile)

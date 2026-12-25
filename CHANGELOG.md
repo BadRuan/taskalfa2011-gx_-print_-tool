@@ -24,9 +24,8 @@
 ### Changed
 
 - **预览渲染改为批量**：旧实现每页起一个 gs 进程并用 `-dFirstPage=N -dLastPage=N` 单页渲染，每个进程重新解析整份 PDF（12 页文档解析 12 遍）；现由 `preview.group_runs` 把 effective 参数相同的连续页合并为一次 gs 调用（`%d` 输出再改名为绝对页号），12 页合成文档 1.50s → 0.57s 且输出字节一致，端到端 `POST /api/preview` 12 页 PDF 0.89s；有 per_page 逐页差异时按差异边界分段、段内仍批量，WYSIWYG 语义不变。
-- `POST /api/preview` 的预览生成与记录建档并行：`build_preview` 与 `submit_preview_job` 目录/数据互不相干，改 `asyncio.gather` 并发跑线程池，大文件省一次串行落盘；失败语义不变（任一 JobError 原样上浮）。
-- 预览缩略图 `loading="lazy" decoding="async"`、大图 `decoding="async"`（前端）：多页文档展开时视口外图片不再与首屏争带宽，解码不阻塞主线程。
-
+- `POST /api/preview` 的预览生成与记录建档并行：`build_preview` 与 `submit_preview_job` 目录/数据互不相干，改 `asyncio.gather(return_exceptions=True)` 并发跑线程池，大文件省一次串行落盘；渲染失败时等建档落地后回滚（见 Fixed）。
+- LibreOffice 转换全局串行（`conversion._lo_lock`）：同一 UserInstallation 不允许多个 soffice 进程，预热线程/并发上传/用户转换不再互踩；预热用非阻塞获取，用户请求绝不排队等预热。
 - `PRAGMA journal_mode=WAL` 只在 `init_db()` 设一次，不再每条连接都执行：WAL 是库文件级持久设置，原来等于每次连接都发起一次写事务。
 - `init_db()` 增加老库补列（`ALTER TABLE ... ADD COLUMN`）：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，v2.0.2 时期建的 `jobs.db` 若缺 `per_page`，升级后写记录会直接 `no column named per_page` 而整条存不进去。
 - token 打印完成后清理预览阶段落的原始上传（记录只引用 `job.pdf`）：此前每个「预览→打印」的文件都会在作业目录里留一份原始上传，最长压 30 天。
@@ -38,6 +37,9 @@
 - `docker-compose.yml` 的 `build` 由写死绝对路径改为相对 `context`（`..` / `../print_vue`），换机器/换用户名不再失效；`PRINTER_IP`/`PRINTER_PORT`/`DATA_HOST_DIR` 支持环境变量覆盖。
 
 ### Fixed
+
+- **预览失败不再残留幽灵「未打印」记录**：并行化后渲染失败时建档线程已落盘（用户拿到 400 且不知道 job_id，历史里永久多一条、重试再建一条）；现 `jobs.discard_preview_record` 在渲染失败后回滚仍为 unprinted 的行 + 作业目录 + 内存索引，已流转 pending/printing/done 的记录不碰。
+- 批量渲染改名缺文件时抛中文 `JobError`（400）而非裸 `FileNotFoundError`（500）：gs 若改变 `%d` 编号语义，`pages=3-6` 类请求不会变成无提示的服务端错误。
 
 - **修复 `podman-compose` 通过根目录软链起栈时的构建失败**：`OSError: Dockerfile not found in .../taskalfa-print/Dockerfile`。根因是 `podman-compose` 对软链的处理会把「软链所在目录的上一级」当基准，`context: ..` 因此多退一层。现改为 `${WORKSPACE_DIR}` 变量（默认值即当前部署路径），两种调用方式（根目录软链 / 仓库内直接）解析结果完全一致。
 - 同时修正 `build.context` 指向：上一版把 context 改成工作区根，会让 Dockerfile 的 `COPY app/`、`COPY requirements.txt` 找不到源文件（它们相对于仓库根）。现 context 分别为 `${WORKSPACE_DIR}/taskalfa-print` 与 `${WORKSPACE_DIR}/print_vue`。
