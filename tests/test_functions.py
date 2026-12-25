@@ -758,6 +758,16 @@ class RecordLifecycleTests(unittest.TestCase):
         self.assertEqual(job["status"], "pending")
         # 逐页预览设置随打印任务透传，保证所见即所打
         self.assertEqual(job["per_page"], per_page)
+        # 一个文件一条记录：预览登记的 unprinted 记录就地流转，打印不另建新记录
+        self.assertEqual(
+            [j["id"] for j in jobs.list_jobs() if j["name"] == "batch.pdf"],
+            [v["job_id"]],
+        )
+        # 创建时间沿用建档时刻（历史排序不会被“打印时刻”打乱）
+        self.assertEqual(job["created_ts"], v["created_ts"])
+        # 流转结果已落库：重启后仍是同一条，且不再停留在“未打印”
+        row = next(j for j in db.load_all_jobs() if j["id"] == v["job_id"])
+        self.assertEqual(row["status"], "pending")
         with jobs._lock:
             self.assertIn(v["job_id"], jobs._queue)
 

@@ -12,6 +12,7 @@
 - `/api/jobs` 支持可选分页：`?limit=&offset=`（`limit` 上限 1000），分页时额外返回 `total`/`limit`/`offset`；**不传 `limit` 时行为与旧版完全一致**（全量、无 `total` 键）。
 - `requirements.txt`：Python 依赖从 Dockerfile 单行 `pip install` 抽出来并加上版本区间（`>=` 当前实测版、`<` 下一主版本），镜像重建不再无约束拉新版本。
 - 测试：扩展名白名单 5 项、损坏图片 2 项、日志解析 3 项、分页 2 项，共 12 条新回归用例。
+- 回归测试：预览建档 → 带 `job_id` 打印「一个文件一条记录」（`submit_print` 函数级 + `POST /api/print` 接口级各一条），防止「预览留的未打印记录 + 打印新建记录」双记录回归。
 
 ### Changed
 

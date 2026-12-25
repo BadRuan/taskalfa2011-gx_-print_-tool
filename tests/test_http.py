@@ -329,6 +329,35 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/jobs?limit=5000").status_code, 422)
         self.assertEqual(self.client.get("/api/jobs?offset=-1").status_code, 422)
 
+    def test_print_with_preview_job_id_keeps_single_history_row(self):
+        """回归：带上预览建档的 job_id 后，历史里这个文件只有一条记录。
+
+        前端曾经只发 token 不发 job_id，于是预览建的「未打印」记录留在历史里，
+        打印又新建一条「已打印」——同一个文件两条，与「上传即建档、就地流转」矛盾。
+        """
+        token = "deadbeef00112233"
+        self._fake_preview(token, {"name": "单条记录.pdf", "size": 11,
+                                   "paper": "A4", "fit": True})
+        view = jobs.submit_preview_job(
+            {"paper": "A4", "fit": "1"}, [("单条记录.pdf", b"%PDF-1.4 x")],
+            "10.0.0.9")
+        jid = view["job_id"]
+        self.assertEqual(view["status"], "unprinted")
+
+        r = self._post("/api/print", {"token": token, "job_id": jid,
+                                       "paper": "A4", "fit": "1",
+                                       "copies": "1", "duplex": "off"}, {})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["job"]["id"], jid)
+
+        r = self.client.get("/api/jobs")
+        self.assertEqual(r.status_code, 200, r.text)
+        rows = r.json()["jobs"]
+        self.assertEqual(len(rows), 1, [j["id"] for j in rows])
+        self.assertEqual(rows[0]["id"], jid)
+        self.assertEqual(rows[0]["status"], "pending")
+        self.assertEqual(rows[0]["created_ts"], view["created_ts"])
+
     def test_print_token_legacy_meta_falls_back_to_fields(self):
         token = "fedcba0987654321"
         self._fake_preview(token, {"name": "旧预览.pdf", "size": 5})

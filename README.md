@@ -231,7 +231,8 @@ cd ~/Documents/print_server && podman-compose up -d
 - **打印预览**：选完文件（或改纸张/适应纸张/页码范围）自动渲染。预览和正式打印共用同一套几何参数
   （可打印区尺寸 + `-dFIXEDMEDIA` + `-dPDFFitPage` 或 `PageOffset` 裁边），
   所以白边、裁切、缩放与真实出纸一致。右侧缩略图切页。
-- 打印：点「开始打印」时提交预览 token，服务端直接复用已转换好的 PDF，不再重传文件。
+- 打印：点「开始打印」时提交预览 token + 预览阶段登记的记录 `job_id`，服务端直接复用已转换好的 PDF
+  （不再重传文件），并让那条「未打印」记录就地流转为「已打印」——历史里一个文件只有一条记录。
 
 ### HTTP 接口
 
@@ -243,7 +244,7 @@ cd ~/Documents/print_server && podman-compose up -d
 | GET | `/api/jobs` | 全量打印记录（前端「打印历史」页用） |
 | POST | `/api/preview` | multipart：`file`(可多个) / `paper` / `fit` / `pages`（如 `1-4`）→ 预览 token + 每页 PNG 地址；页码范围格式错 → 400 |
 | GET | `/api/preview/<token>/p<N>.png` | 预览图（灰度 PNG，120dpi，页号=文档真实页号） |
-| POST | `/api/print` | multipart：`token` 或 `file` + `copies`/`duplex`/`paper`/`pages`/`fit` → 400 字段不合法（份数、页码范围）；413 超限；503 并发满 |
+| POST | `/api/print` | multipart：`token`（+ 可选 `job_id` 复用预览记录）或 `file` + `copies`/`duplex`/`paper`/`pages`/`fit` → 400 字段不合法（份数、页码范围、`job_id` 不存在/已打印）；413 超限；503 并发满 |
 | POST | `/api/test` | 打印内置测试页 |
 
 ## 测试与验证
