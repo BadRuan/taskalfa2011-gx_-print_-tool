@@ -12,6 +12,7 @@ import struct
 import tempfile
 import time
 import unittest
+import uuid
 
 from app import config
 from app.errors import JobError
@@ -1126,6 +1127,310 @@ class PreviewBatchTests(unittest.TestCase):
                          digest(os.path.join(rdir, "p1.png")), "未覆盖页应不受影响")
         self.assertNotEqual(digest(os.path.join(pdir, "p2.png")),
                             digest(os.path.join(rdir, "p2.png")), "旋转页应与原页不同")
+
+
+def _png_stub(page: int, width: int = 90, height: int = 128) -> bytes:
+    """伪造一份带合法 PNG 头的字节：足以让 _png_size 读出宽高，体积很小。"""
+    return (b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\r" + b"IHDR"
+            + struct.pack(">II", width, height) + ("p%d" % page).encode())
+
+
+class _FakeGs:
+    """把 ghostscript 换成「按 -dFirstPage/-dLastPage 写出假 PNG」的假进程。
+
+    预览渲染是「起进程 → 读输出文件」，真 gs 在宿主上未必存在；这里只关心
+    「哪几页被重画、产物落在哪儿、meta 怎么变」，不关心像素内容。
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self._original = conversion._run
+
+    def __enter__(self) -> "_FakeGs":
+        conversion._run = self._run
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        conversion._run = self._original
+
+    @staticmethod
+    def pages_of(cmd: list[str]) -> tuple[int, int]:
+        def value(flag: str) -> int:
+            return int(next(a for a in cmd if a.startswith(flag)).split("=", 1)[1])
+        return value("-dFirstPage="), value("-dLastPage=")
+
+    def _run(self, cmd: list[str], timeout: float = 600) -> bytes:
+        self.calls.append(list(cmd))
+        out = next(a for a in cmd if a.startswith("-sOutputFile=")).split("=", 1)[1]
+        first, last = self.pages_of(cmd)
+        for offset, page in enumerate(range(first, last + 1), start=1):
+            path = out % offset if "%d" in out else out
+            with open(path, "wb") as f:
+                f.write(_png_stub(page))
+        return b""
+
+
+def _page_span(cmd: list[str]) -> tuple[int, int]:
+    """从 gs 命令里取 (首, 末+1)，方便把调用展开成页号序列。"""
+    def value(flag: str) -> int:
+        return int(next(a for a in cmd if a.startswith(flag)).split("=", 1)[1])
+    return value("-dFirstPage="), value("-dLastPage=") + 1
+
+
+def _fake_preview(token: str, count: int = 3, **meta_extra: object) -> str:
+    """建一个「已渲染完成」的预览目录（job.pdf + meta.json + p1..pN.png）。"""
+    directory = os.path.join(preview.PREVIEW_DIR, token)
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "job.pdf"), "wb") as f:
+        f.write(b"%PDF-1.4 fake")
+    for page in range(1, count + 1):
+        with open(os.path.join(directory, "p%d.png" % page), "wb") as f:
+            f.write(_png_stub(page))
+    meta = {"name": "假预览.pdf", "size": 12, "created": time.time(),
+            "paper": "A4", "fit": True, "fit_to_page": True,
+            "rotate": 0, "scale": 100, "pages": None, "per_page": {},
+            "count": count, "rev": 1}
+    meta.update(meta_extra)
+    with open(os.path.join(directory, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    return directory
+
+
+class PreviewSettingsTests(unittest.TestCase):
+    """就地重渲染（不重传文件）：只重画 effective 参数变了的页。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self._orig_dir = preview.PREVIEW_DIR
+        preview.PREVIEW_DIR = self.tmp.name
+        self.addCleanup(setattr, preview, "PREVIEW_DIR", self._orig_dir)
+
+    def test_merge_settings_normalizes_and_ignores_invalid(self):
+        meta = {"paper": "A4", "fit": True, "fit_to_page": True,
+                "rotate": 0, "scale": 100, "pages": None, "per_page": {}}
+        merged = preview.merge_settings(meta, {
+            "paper": "B5",            # 未知纸张：忽略
+            "fit_to_page": False,
+            "rotate": 45,             # 非法角度：忽略
+            "scale": -5,              # 非法缩放：忽略
+            "pages": "2-3",
+            "per_page": {"1": {"rotate": 90}, "x": {"rotate": 90},
+                         "2": {"rotate": 33}},
+        })
+        self.assertEqual(merged["paper"], "A4")
+        self.assertFalse(merged["fit"])
+        self.assertFalse(merged["fit_to_page"])
+        self.assertEqual(merged["rotate"], 0)
+        self.assertEqual(merged["scale"], 100)
+        self.assertEqual(merged["pages"], [2, 3])
+        self.assertEqual(merged["per_page"], {"1": {"rotate": 90}})
+
+    def test_coerce_range_forms(self):
+        self.assertIsNone(preview.coerce_range(""))
+        self.assertIsNone(preview.coerce_range(None))
+        self.assertEqual(preview.coerce_range("1-4"), [1, 4])
+        self.assertEqual(preview.coerce_range([2, 3]), [2, 3])
+        # 非法范围一律 400：静默归一成「全部页」会让用户拼错页码时预览突然变全文
+        for bad in ("1-2-3", [3, 2], [0, 2], 5, True, {"a": 1}):
+            with self.assertRaises(JobError, msg=repr(bad)):
+                preview.coerce_range(bad)
+
+    def test_group_pages_merges_only_adjacent_equal(self):
+        meta = {"rotate": 0, "scale": 100, "fit_to_page": False,
+                "per_page": {"2": {"rotate": 90}, "3": {"rotate": 90}}}
+        runs = preview.group_pages(meta, [5, 1, 2, 3, 9])
+        self.assertEqual([(s, e) for s, e, _ in runs], [(1, 1), (2, 3), (5, 5), (9, 9)])
+        self.assertEqual(runs[1][2]["rotate"], 90)
+
+    def test_split_for_parallel_short_doc_is_single_run(self):
+        """3 页以内不切：多起一个 gs 进程的解析开销比并行收益更大。"""
+        runs = [(1, 3, {"rotate": 0, "scale": 100, "fit_to_page": False})]
+        self.assertEqual(preview._split_for_parallel(runs), runs)
+
+    def test_split_for_parallel_covers_every_page_once(self):
+        runs = [(1, 12, {"rotate": 0, "scale": 100, "fit_to_page": False})]
+        chunks = preview._split_for_parallel(runs)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual([p for s, e, _ in chunks for p in range(s, e + 1)],
+                         list(range(1, 13)))
+
+    def test_apply_settings_rerenders_only_changed_page(self):
+        token = "a1b2c3d4e5f60718"
+        directory = _fake_preview(token, count=3)
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            before = preview.preview_payload(token, json.load(f))
+        urls_before = {i["page"]: i["url"] for i in before["images"]}
+        with _FakeGs() as gs:
+            info = preview.apply_settings(token, {
+                "rotate": 0, "scale": 100, "fit_to_page": True,
+                "per_page": {"2": {"rotate": 90}},
+            })
+        self.assertEqual(len(gs.calls), 1, "只有第 2 页需要重画")
+        self.assertEqual(_FakeGs.pages_of(gs.calls[0]), (2, 2))
+        self.assertEqual(info["rev"], 2)
+        self.assertEqual([i["page"] for i in info["images"]], [1, 2, 3])
+        urls_after = {i["page"]: i["url"] for i in info["images"]}
+        # 逐页版本号：没重画的页 URL 不变（浏览器不会为它们重新发请求），
+        # 重画的页 URL 必须变（否则 no-store 下浏览器会一直显示旧图）。
+        self.assertEqual(urls_after[1], urls_before[1])
+        self.assertEqual(urls_after[3], urls_before[3])
+        self.assertNotEqual(urls_after[2], urls_before[2])
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            stored = json.load(f)
+        self.assertEqual(stored["rev"], 2)
+        self.assertEqual(stored["per_page"], {"2": {"rotate": 90}})
+        # 未改动的页不应被重写（内容仍是假 PNG 的 p1 标记）
+        with open(os.path.join(directory, "p1.png"), "rb") as f:
+            self.assertTrue(f.read().endswith(b"p1"))
+
+    def test_apply_settings_noop_still_bumps_rev_without_rendering(self):
+        token = "a1b2c3d4e5f60719"
+        _fake_preview(token, count=2)
+        with _FakeGs() as gs:
+            info = preview.apply_settings(token, {"rotate": 0, "scale": 100})
+        self.assertEqual(gs.calls, [], "设置未变化时不该起 gs")
+        self.assertEqual(info["rev"], 2)
+
+    def test_apply_settings_renders_missing_image(self):
+        """缺图（历史预览/中途失败）必须补画，不能把 404 图当正常返回。"""
+        token = "a1b2c3d4e5f6071a"
+        directory = _fake_preview(token, count=2)
+        os.unlink(os.path.join(directory, "p2.png"))
+        with _FakeGs() as gs:
+            preview.apply_settings(token, {"scale": 100})
+        self.assertEqual(_FakeGs.pages_of(gs.calls[0]), (2, 2))
+        self.assertTrue(os.path.isfile(os.path.join(directory, "p2.png")))
+
+    def test_apply_settings_range_change_rerenders_range(self):
+        token = "a1b2c3d4e5f6071b"
+        _fake_preview(token, count=4)
+        with _FakeGs() as gs:
+            info = preview.apply_settings(token, {"pages": "2-3"})
+        self.assertEqual([i["page"] for i in info["images"]], [2, 3])
+        self.assertEqual(info["range"], [2, 3])
+        self.assertEqual(sorted(_FakeGs.pages_of(c) for c in gs.calls), [(2, 3)])
+
+    def test_apply_settings_rejects_start_page_beyond_document(self):
+        token = "a1b2c3d4e5f6071f"
+        _fake_preview(token, count=3)
+        with self.assertRaises(JobError):
+            preview.apply_settings(token, {"pages": "9-10"})
+
+    def test_render_parallel_path_produces_all_pages(self):
+        """并行切段（>=4 页）必须把每一页都落到 p<页>.png，且不留临时文件。
+
+        纯函数用例只验证「切了」，这里跑真实的多线程分支。
+        """
+        token = "a1b2c3d4e5f60720"
+        directory = _fake_preview(token, count=12)
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        with _FakeGs() as gs:
+            preview.render_preview_pages(os.path.join(directory, "job.pdf"), directory,
+                                         1, 12, "A4", meta)
+        self.assertGreater(len(gs.calls), 1, "12 页应切成多段并行")
+        files = sorted(n for n in os.listdir(directory) if n.endswith(".png"))
+        self.assertEqual(files, sorted("p%d.png" % n for n in range(1, 13)))
+        self.assertEqual([n for n in os.listdir(directory) if n.startswith("b")], [],
+                         "临时文件必须清理干净")
+        # 每页只被渲染一次（分段之间不重叠、不遗漏）
+        rendered = [p for cmd in gs.calls for p in range(*_page_span(cmd))]
+        self.assertEqual(sorted(rendered), list(range(1, 13)))
+
+    def test_render_failure_propagates_and_cleans_temp_files(self):
+        """某一段渲染失败：异常原样上抛，且不留 b*.png 半成品。"""
+        token = "a1b2c3d4e5f60721"
+        directory = _fake_preview(token, count=12)
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+
+        class _Boom(_FakeGs):
+            def _run(self, cmd: list[str], timeout: float = 600) -> bytes:
+                first, _last = self.pages_of(cmd)
+                if first == 10:            # 让最后一段失败
+                    self.calls.append(list(cmd))
+                    with open(next(a for a in cmd
+                                   if a.startswith("-sOutputFile=")).split("=", 1)[1]
+                              .replace("%d", "1"), "wb") as f:
+                        f.write(b"partial")
+                    raise RuntimeError("gs 崩了")
+                return super()._run(cmd, timeout)
+
+        with _Boom():
+            with self.assertRaises(RuntimeError):
+                preview.render_preview_pages(os.path.join(directory, "job.pdf"),
+                                             directory, 1, 12, "A4", meta)
+        self.assertEqual([n for n in os.listdir(directory) if n.startswith("b")], [],
+                         "失败段的临时文件必须清理")
+
+    def test_apply_settings_rejects_non_string_pages(self):
+        """非字符串/数组的 pages 必须 400，而不是渲染完再 500 或静默当全部页。"""
+        token = "a1b2c3d4e5f60722"
+        _fake_preview(token, count=3)
+        for bad in ([2, 1], 5, True):
+            with self.assertRaises(JobError, msg=repr(bad)):
+                preview.apply_settings(token, {"pages": bad})
+
+    def test_apply_settings_expired_preview(self):
+        from app.errors import PreviewExpired
+        with self.assertRaises(PreviewExpired):
+            preview.apply_settings("deadbeefdeadbeef", {"rotate": 90})
+
+    def test_apply_settings_rejects_corrupt_meta(self):
+        from app.errors import PreviewExpired
+        token = "a1b2c3d4e5f6071c"
+        directory = _fake_preview(token, count=1)
+        with open(os.path.join(directory, "meta.json"), "w") as f:
+            f.write("not json")
+        with self.assertRaises(PreviewExpired):
+            preview.apply_settings(token, {"rotate": 90})
+
+    def test_apply_settings_keeps_fit_fields_in_sync(self):
+        token = "a1b2c3d4e5f6071d"
+        directory = _fake_preview(token, count=1)
+        with _FakeGs():
+            preview.apply_settings(token, {"fit_to_page": False})
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            stored = json.load(f)
+        self.assertFalse(stored["fit"])
+        self.assertFalse(stored["fit_to_page"])
+
+    def test_preview_payload_marks_truncation(self):
+        token = "a1b2c3d4e5f6071e"
+        directory = _fake_preview(token, count=20, pages=[1, 20])
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        payload = preview.preview_payload(token, meta)
+        self.assertEqual(payload["rendered"], 12)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual([i["page"] for i in payload["images"]], list(range(1, 13)))
+
+
+class PreviewSettingsRecordTests(unittest.TestCase):
+    """就地重渲染后同步记录：只改未打印/出错的记录，已流转的不碰。"""
+
+    def test_update_preview_record_only_touches_unprinted(self):
+        jid = "prev" + uuid.uuid4().hex[:6]
+        self.addCleanup(_delete_db_jobs, jid)
+        with jobs._lock:
+            jobs._jobs[jid] = {"id": jid, "name": "a.pdf", "size": 1,
+                               "status": "unprinted", "paper": "A4",
+                               "fit": True, "rotate": 0, "pages": None,
+                               "per_page": None, "copies": 1, "duplex": "off"}
+        jobs.update_preview_record(jid, {"paper": "A3", "rotate": 90,
+                                         "per_page": {"1": {"rotate": 90}},
+                                         "status": "done"})
+        with jobs._lock:
+            job = jobs._jobs[jid]
+            self.assertEqual(job["paper"], "A3")
+            self.assertEqual(job["rotate"], 90)
+            self.assertEqual(job["per_page"], {"1": {"rotate": 90}})
+            self.assertEqual(job["status"], "unprinted", "状态不可被设置接口改写")
+            job["status"] = "done"
+        jobs.update_preview_record(jid, {"paper": "A5"})
+        with jobs._lock:
+            self.assertEqual(jobs._jobs[jid]["paper"], "A3", "已完成的记录不参与同步")
 
 
 class PrewarmTests(unittest.TestCase):
