@@ -226,6 +226,34 @@ class HttpSmokeTests(unittest.TestCase):
         with open(os.path.join(d, "meta.json"), "w") as f:
             f.write(json.dumps(meta, ensure_ascii=False))
 
+    def test_preview_page_served_as_png(self):
+        """P2-a 回归：预览图用 FileResponse 逗流返回，仍是 image/png 且内容完整。"""
+        token = "cafebabe12345678"
+        d = os.path.join(str(preview_service.PREVIEW_DIR), token)
+        os.makedirs(d, exist_ok=True)
+        payload = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        with open(os.path.join(d, "p1.png"), "wb") as f:
+            f.write(payload)
+
+        r = self.client.get("/api/preview/%s/p1.png" % token)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers["content-type"], "image/png")
+        self.assertEqual(r.content, payload)
+        # 全站中间件仍然强制 no-store（不被 FileResponse 的缓存头覆盖成矛盾状态）
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
+
+    def test_preview_page_rejects_hidden_and_non_png(self):
+        token = "cafebabe87654321"
+        d = os.path.join(str(preview_service.PREVIEW_DIR), token)
+        os.makedirs(d, exist_ok=True)
+        for name in (".hidden.png", "evil.txt"):
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(b"x")
+        for name in (".hidden.png", "evil.txt"):
+            self.assertEqual(
+                self.client.get("/api/preview/%s/%s" % (token, name)).status_code,
+                404, name)
+
     def test_print_token_meta_is_geometry_authority(self):
         token = "abcdef1234567890"
         self._fake_preview(token, {"name": "预览文件.pdf", "size": 9,

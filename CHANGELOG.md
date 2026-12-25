@@ -27,6 +27,16 @@
 - 损坏图片不再以未捕获异常上浮成 500：`to_pdf` 的图片分支包 `JobError`，用户看到「图片文件已损坏或格式不受支持」而非「服务处理失败」。
 - 预览 `meta.json` 解析失败时只回退几何参数、不再静默 `pass`：现在记 `warning` 并带堆栈，避免「打印与预览不一致」却无从排查。
 - `experiments/offline_e2e.py` 修正端口语义：原先传 `-e WEB_PORT=18099` 但镜像 entrypoint 写死 8080，探测端口与实际不符；现统一用 `APP_PORT`。
+- `read_upload` 拒绝 `Transfer-Encoding: chunked` 请求，并增加读取时的累计字节校验：原先只认 `Content-Length`，chunked 或伪造该头的请求可绕过 300 MB 上限。
+- 预览图改用 `FileResponse` 流式返回（不再整文件 `read()` 进内存），并额外拒绝隐藏文件名（`.` 开头）。
+
+### Security
+
+- 上传体积检查双层化：请求头 `Content-Length` 快速拒绝 + 读流时累计字节数。
+
+### CI
+
+- 新增 `.github/workflows/backend-ci.yml`：push/PR 自动跑依赖安装、单元与接口测试、`compileall` 语法检查。此前 109 项测试只能靠人工执行。
 
 ### 历史待发布（v2.0.2 之后累积，本次一并纳入）
 

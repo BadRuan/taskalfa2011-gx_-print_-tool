@@ -296,6 +296,26 @@ class DepsTests(unittest.TestCase):
             asyncio.run(read_upload(req))
         self.assertIn("Content-Length", str(cm.exception))
 
+    def test_read_upload_rejects_chunked_encoding(self):
+        """P1-b 回归：chunked 请求无可信总长度，直接拒绝而不是放过体积检查。"""
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("transfer-encoding", "chunked")],
+            body=b"--x--\r\n")
+        with self.assertRaises(JobError) as cm:
+            asyncio.run(read_upload(req))
+        self.assertIn("分块上传", str(cm.exception))
+
+    def test_read_upload_rejects_chunked_with_content_length(self):
+        # 两个头同时存在时 chunked 优先（RFC 7230），仍必须拒绝
+        req = self._request(
+            [("content-type", "multipart/form-data; boundary=x"),
+             ("transfer-encoding", "Chunked"),
+             ("content-length", "10")],
+            body=b"--x--\r\n")
+        with self.assertRaises(JobError):
+            asyncio.run(read_upload(req))
+
     def test_read_upload_drops_empty_name_field(self):
         # 空 name 的 field part 对齐旧 _parse_multipart 的 elif name: 语义 → 丢弃
         raw = (b"--x\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nv\r\n"
