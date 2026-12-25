@@ -44,6 +44,8 @@ from app.config import (
 from app.errors import JobError
 from app.services import ooxml
 
+log = logging.getLogger(__name__)
+
 # Pillow 解压炸弹护栏：必须在 Image.open 之前设，Pillow 在 open() 时就会检查。
 # 上限见 config.MAX_IMAGE_PIXELS（A3@600dpi 约 3400 万像素，留了近 6 倍余量）。
 if HAVE_PIL:
@@ -110,7 +112,7 @@ def _image_to_pdf(src: str, outdir: str) -> str:
     except JobError:
         raise
     except Exception:
-        logging.exception("图片转 PDF 失败: %s", src)
+        log.exception("图片转 PDF 失败: %s", src)
         raise JobError("图片文件已损坏或格式不受支持") from None
     return out
 
@@ -138,7 +140,7 @@ def to_pdf(src: str, outdir: str) -> str:
     # 不必再让 LibreOffice 重排一次。
     key = conv_cache_key(src)
     if cache_fetch(key, out):
-        logging.info("转换缓存命中：%s", os.path.basename(src))
+        log.info("转换缓存命中：%s", os.path.basename(src))
         return out
     # 预处理：摘掉页眉/页脚里的 mso-fit-shape-to-text。Word 用它做页脚页码文本框，
     # LibreOffice 会因此反复重排（实测 58s → 2.2s，且旧实现会丢掉大半页数），
@@ -150,7 +152,7 @@ def to_pdf(src: str, outdir: str) -> str:
                   "-env:UserInstallation=" + prof,
                   "--convert-to", "pdf", "--outdir", outdir, use], timeout=600)
     except Exception:
-        logging.exception("libreoffice 转换异常")  # 真实原因进容器日志
+        log.exception("libreoffice 转换异常")  # 真实原因进容器日志
         # 容错：libreoffice 偶发非零退出但仍可能已产出 PDF，先看产物再定
     finally:
         if tmpdir:
@@ -236,7 +238,7 @@ def cache_fetch(key: str, dest: str) -> bool:
         shutil.copyfile(src, dest)
         return True
     except Exception:
-        logging.warning("转换缓存读取失败（降级为直接转换）：%s", key, exc_info=True)
+        log.warning("转换缓存读取失败（降级为直接转换）：%s", key, exc_info=True)
         return False
 
 
@@ -253,7 +255,7 @@ def cache_store(key: str, pdf: str) -> None:
         shutil.copyfile(pdf, tmp)
         os.replace(tmp, target)
     except Exception:
-        logging.warning("转换缓存写入失败（不影响本次转换）：%s", key, exc_info=True)
+        log.warning("转换缓存写入失败（不影响本次转换）：%s", key, exc_info=True)
 
 
 def purge_conv_cache(keep_days: int) -> None:
@@ -295,7 +297,7 @@ def prewarm_libreoffice() -> None:
     libreoffice_version()
     # 非阻塞：用户转换在跑就不预热（预热是纯优化，绝不让请求排队等它）
     if not _lo_lock.acquire(blocking=False):
-        logging.info("已有 LibreOffice 转换在跑，跳过预热")
+        log.info("已有 LibreOffice 转换在跑，跳过预热")
         return
     tmpdir = tempfile.mkdtemp(prefix="lo-prewarm-")
     try:
@@ -321,9 +323,9 @@ def prewarm_libreoffice() -> None:
         _run(["libreoffice", "--headless", "--norestore",
               "-env:UserInstallation=" + prof,
               "--convert-to", "pdf", "--outdir", tmpdir, docx], timeout=180)
-        logging.info("LibreOffice 预热完成")
+        log.info("LibreOffice 预热完成")
     except Exception:
-        logging.info("LibreOffice 预热失败（不影响服务，首次转换会慢几秒）",
+        log.info("LibreOffice 预热失败（不影响服务，首次转换会慢几秒）",
                      exc_info=True)
     finally:
         _lo_lock.release()

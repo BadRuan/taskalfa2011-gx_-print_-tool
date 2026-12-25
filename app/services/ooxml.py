@@ -34,6 +34,8 @@ import shutil
 import tempfile
 import zipfile
 
+log = logging.getLogger(__name__)
+
 # Word 给 VML 文本框写的私有 CSS 属性名（「调整形状以适应文字」）。
 FIT_SHAPE_ATTR = "mso-fit-shape-to-text"
 
@@ -115,8 +117,8 @@ def prepare(src: str) -> tuple[str, str | None]:
                 shutil.rmtree(tmpdir, ignore_errors=True)
                 raise
     except Exception:
-        logging.warning("OOXML 预处理失败，按原文件转换：%s", src, exc_info=True)
+        log.warning("OOXML 预处理失败，按原文件转换：%s", src, exc_info=True)
         return src, None
-    logging.info("已摘掉 %s（规避 LibreOffice 布局死循环）：%s",
+    log.info("已摘掉 %s（规避 LibreOffice 布局死循环）：%s",
                  FIT_SHAPE_ATTR, os.path.basename(src))
     return target, tmpdir

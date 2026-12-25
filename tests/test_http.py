@@ -420,10 +420,59 @@ class HttpSmokeTests(unittest.TestCase):
         ids2 = {j["id"] for j in r2}
         self.assertFalse(ids1 & ids2)
 
-        # 不传 limit：全量，且不带 total 键（向后兼容）
+        # 不传 limit：仍是全量（向后兼容）；total 现在总是返回（只加键不删键），
+        # 让「打印历史」不传 limit 时也能算页数/显示总数
         full = self.client.get("/api/jobs").json()
-        self.assertNotIn("total", full)
+        self.assertEqual(full["total"], base)
         self.assertEqual(len(full["jobs"]), base)
+        self.assertNotIn("limit", full, "不传 limit 时不应回显 limit")
+        # 纸张筛选面来自全库（不是当前页）
+        self.assertIsInstance(full["papers"], list)
+
+    def test_api_jobs_server_side_filters(self):
+        """筛选在服务端完成：total 必须是「命中条数」，papers 是全库筛选面。"""
+        def seed(jid, **kw):
+            row = {"id": jid, "name": "a.pdf", "size": 1, "copies": 1,
+                   "duplex": "off", "paper": "A4", "dpi": 600, "fit": False,
+                   "rotate": 0, "scale": 100, "pages": None, "per_page": {},
+                   "status": "done", "message": "", "client_ip": "10.0.0.1",
+                   "created_ts": 1763000000 + len(jobs._jobs)}
+            row.update(kw)
+            with jobs._lock:
+                jobs._jobs[jid] = row
+
+        seed("f-a4", paper="A4", name="交接表.pdf")
+        seed("f-a3", paper="A3", name="合同.pdf", client_ip="192.168.0.7")
+        seed("f-err", paper="A4", status="error", name="坏文件.PDF")
+
+        r = self.client.get("/api/jobs?paper=A4&limit=25")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["total"], 2, "total 应为命中条数，不是全库")
+        self.assertEqual({j["id"] for j in body["jobs"]}, {"f-a4", "f-err"})
+        self.assertIn("A3", body["papers"], "papers 是全库筛选面，不随筛选收缩")
+
+        self.assertEqual(self.client.get("/api/jobs?status=error").json()["total"], 1)
+        # .pdf 忽略大小写后命中 3 条（含 坏文件.PDF）
+        self.assertEqual(self.client.get("/api/jobs?q=.pdf").json()["total"], 3)
+        self.assertEqual(self.client.get("/api/jobs?client_ip=192.168").json()["total"], 1)
+        self.assertEqual(self.client.get("/api/jobs?duplex=long").json()["total"], 0)
+
+        # 分页与筛选组合：第二页不能重复第一页
+        p1 = self.client.get("/api/jobs?paper=A4&limit=1&offset=0").json()
+        p2 = self.client.get("/api/jobs?paper=A4&limit=1&offset=1").json()
+        self.assertEqual(p1["total"], 2)
+        self.assertNotEqual(p1["jobs"][0]["id"], p2["jobs"][0]["id"])
+        self.assertEqual(self.client.get("/api/jobs?paper=A4&limit=1&offset=9").json()["jobs"], [])
+
+    def test_api_jobs_rejects_bad_filter_values(self):
+        """非法枚举/日期直接 400，不静默返回“空结果”（静默会让用户以为筛过了）。"""
+        self.assertEqual(self.client.get("/api/jobs?status=bogus").status_code, 400)
+        self.assertEqual(self.client.get("/api/jobs?duplex=sideways").status_code, 400)
+        self.assertEqual(self.client.get("/api/jobs?date_from=2026/12/25").status_code, 400)
+        self.assertEqual(self.client.get("/api/jobs?date_to=2026-13-45").status_code, 400)
+        # 合法值不报错
+        self.assertEqual(self.client.get("/api/jobs?date_from=2026-12-01").status_code, 200)
 
     def test_api_jobs_rejects_bad_pagination(self):
         self.assertEqual(self.client.get("/api/jobs?limit=0").status_code, 422)

@@ -119,6 +119,15 @@ podman-compose up -d
 OCI 格式构建会**静默忽略 Dockerfile 的 HEALTHCHECK**（项目自述限制）。先用 `podman build --format docker`
 预构建、`up` 直接引用镜像，健康检查才生效。
 
+> ⚠️ **`--force-recreate` 会连带重建镜像**（实测 2026-12-25，podman-compose 1.6）：
+> `podman-compose up -d --force-recreate` 会用它自己的 OCI build 覆盖你刚 `podman build --format docker`
+> 出来的同名镜像，HEALTHCHECK 因此**静默丢失**（`podman inspect <容器> --format '{{json .Config.Healthcheck}}'`
+> 变成 `null`，且不会有任何报错）。需要重建容器时一定加 `--no-build`：
+> ```bash
+> podman build --format docker --http-proxy=false -t tasklafa-print-backend:latest taskalfa-print
+> podman-compose up -d --no-build --force-recreate print-backend
+> ```
+
 ### ⚠️ compose 的 build.context 为什么用 `${WORKSPACE_DIR}` 而不是 `..`
 
 实测坑（2026-12-25）：**podman-compose 通过根目录软链调用时，会把`软链所在目录的上一级`当成
@@ -163,6 +172,8 @@ OSError: Dockerfile not found in .../dev_project/taskalfa-print/Dockerfile
 ```bash
 podman build --format docker --http-proxy=false -t tasklafa-print-backend:latest taskalfa-print
 podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据不受影响
+# 需要强制重建容器时加 --no-build，否则 podman-compose 会自己重建 OCI 镜像（丢 HEALTHCHECK）
+# podman-compose up -d --no-build --force-recreate print-backend
 ```
 
 ### 环境变量
@@ -179,6 +190,7 @@ podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据�
 | `MAX_RASTER_BYTES` | `2147483648`（2 GiB） | 单次打印的中间数据（光栅）体积上限；同时校验磁盘余量（光栅+KPSL 双份 + 256 MB） |
 | `MAX_IMAGE_FRAMES` | `50` | 多帧图片（多页 TIFF/GIF）帧数上限 |
 | `MAX_IMAGE_TOTAL_PIXELS` | `200000000` | 多帧图片**累计**像素上限（不是单帧），防多帧把内存吃干 |
+| `LOG_LEVEL` | `INFO` | `app.*` 日志器级别（uvicorn 把 root 留在 WARNING，不设这个就看不到「缓存命中」「OOXML 预处理」这类 INFO 日志）；设 `WARNING` 即回到只打异常 |
 | `DATA_HOST_DIR` | `/home/ruanfumin/Documents/Docker/tasklafa_print/data` | **宿主**数据目录（compose 变量），换机器/换用户时用它覆盖挂载源 |
 | `WORKSPACE_DIR` | `/home/ruanfumin/Documents/dev_project/print_server` | **工作区根**（两个仓库的共同上级），决定 compose 的 `build.context`；换机器时覆盖实现可移植 |
 
@@ -257,7 +269,7 @@ cd ~/Documents/print_server && podman-compose up -d
 | GET | `/` | 已移除（2026-11-30 前后端分离，内置页面删除，恒 404；页面改由 print_vue 提供） |
 | GET | `/api/health` | `{"ok": true}` |
 | GET | `/api/state` | 打印机状态 + 最近作业列表 |
-| GET | `/api/jobs` | 全量打印记录（前端「打印历史」页用） |
+| GET | `/api/jobs` | 打印记录，按创建时间倒序。查询参数（均可选，多个条件 AND）：`limit`(1–1000)/`offset`（分页）、`status`(unprinted/pending/printing/done/error)、`paper`、`duplex`(off/long/short)、`client_ip`（子串，忽略大小写）、`q`（文件名子串，忽略大小写）、`date_from`/`date_to`（`YYYY-MM-DD`，**本地时区日历日**，含当天）。响应 `{jobs, total, papers, offset, limit?}`——`total` 是**命中筛选**的条数、`papers` 是**全库**纸张（供下拉）。非法枚举/日期 → 400；不传任何参数 → 全量（旧行为） |
 | POST | `/api/preview` | multipart：`files`(可多个) / `paper` / `fit`或`fit_to_page` / `pages`（如 `1-4`）/ `rotate`(0/90/180/270) / `scale`(百分数) / `per_page`(逐页 JSON) / `job_id`(复用预览建档记录) → 预览 token + 每页 PNG 地址；页码范围格式错 → 400（来源 IP 由服务端从 XFF 最后一跳判定，不接受前端上报） |
 | GET | `/api/preview/<token>/p<N>.png` | 预览图（灰度 PNG，120dpi，页号=文档真实页号；URL 带 `?v=<rev>` 做缓存失效） |
 | POST | `/api/preview/<token>/settings` | JSON：`paper`/`fit_to_page`(或`fit`)/`pages`/`rotate`/`scale`/`per_page`/`job_id`，就地重渲染（不重传文件），响应与 `POST /api/preview` 同形；token 过期 → 404 `preview_expired` |

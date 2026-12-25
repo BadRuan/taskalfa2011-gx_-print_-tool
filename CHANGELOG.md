@@ -7,6 +7,13 @@
 
 ### Added
 
+- `/api/jobs` 支持**服务端筛选**：`status`（枚举）/ `paper` / `duplex`（枚举）/ `client_ip`（子串，忽略大小写）/ `q`（文件名子串，忽略大小写）/ `date_from` / `date_to`（`YYYY-MM-DD`，**本地时区日历日**，含当天）。多个条件 AND；非法枚举或日期直接 **400**（不静默返回空结果——静默最坑，用户以为筛过了）。筛选实现为纯内存比对（`jobs.match_filters`），与前端旧逻辑逐项对齐（含“晚上 23:30 仍属当天，不被 UTC 截断”）。
+- `/api/jobs` 响应新增两个字段：`total`（**命中筛选条件**的总条数，以前只在传 `limit` 时给，现在总是返回）与 `papers`（**全库**去重纸张名，供筛选下拉——必须不随筛选收缩，否则筛窄后用户退不回来）。`limit` 仍未仅传时才回显，旧调用方不受影响。
+- 测试：筛选语义 8 条 + 筛选与分页组合 5 条 + HTTP 层筛选/非法值 2 条，共 15 条新用例。
+
+- `app/logging_setup.py` + `config.LOG_LEVEL`（默认 `INFO`）：给 `app` 这一个父 logger 挂 handler 并关掉 `propagate`，让 `logging.info` 真的出现在 `podman logs` 里。uvicorn 只给自己的 logger 挂 handler，root 仍是 WARNING 且无 handler，此前「转换缓存命中」「已摘掉 mso-fit-shape-to-text」「从 SQLite 恢复 N 条」这类 INFO 日志**一条都看不到**（只能看到 warning/exception，恰好都是出事了的分支）。幂等、不动 root、不影响 uvicorn 访问日志；`LOG_LEVEL=WARNING` 即回到旧观感。
+- 测试：发送安全 6 条（部分发送不重试、零字节重试、空数据不重试、文件缺失快速失败、部分写入不丢字节）+ 日志 4 条，共 10 条新用例。
+
 - **单次打印的资源闸门**（`config.MAX_PRINT_PAGES` 默认 200 页、`MAX_RASTER_BYTES` 默认 2 GiB，均可用环境变量覆盖）：打印链路会先把整份文档写成 CUPS 光栅（A4@600dpi 8bpc ≈ 32.6 MB/页、A3 ≈ 66.5 MB/页）再转 KPSL，此前**没有任何上限**——200 页 A4 就是 6.5 GB，能把 `/data` 写满（写满后 SQLite 写失败只在日志里嚽掉，历史会静默丢失）。现由 `conversion.check_print_budget` 在写入任何中间文件前卡页数、体积与磁盘余量（光栅+KPSL 双份 + 256 MB 余量），超限返回 400 中文提示（「请拆分后分次打印」）。token 路径在提交时先卡一次（不入队、不落 error 记录），worker 里再卡一次（盖住直接传文件上传的路径）。
 - **多帧图片的帧数/累计像素双闸门**（`MAX_IMAGE_FRAMES` 默认 50、`MAX_IMAGE_TOTAL_PIXELS` 默认 2 亿）：旧实现只靠 Pillow 的**单帧**像素上限，而多页 TIFF/GIF 会先把所有帧 `copy()+convert("RGB")` 驻留内存（单帧 600 dpi A3 约 100 MB），300 MB 上传额度内就能把内存吃干。现在边迭代边累加预算，超限抛中文 `JobError`。
 - `jobs.db` 新增 `scale` 列（老库由 `_ensure_columns` 自动 `ALTER TABLE` 补上）：全局缩放是预览的几何权威，必须随作业持久化。
@@ -71,6 +78,8 @@
 
 ### Fixed
 
+- **`_send_chunks` 不处理 `send()` 的部分写入**（静默丢字节）：`socket.send` 允许只写一部分（对端接收缓冲满/窗口限制），旧实现把返回值当成“这一片写完了”直接进下一片，中间那段字节就丢了——打印机收到缺字节的 KPSL（错页/花屏），而服务端报成功。现在把返回的 n 减到 0 为止。新增“每次只写 7 字节”的套接字回归用例。
+- 待发送文件不存在/不可读时不再耗掉 10 秒重试：先查文件再连打印机。
 - **重复打印（双击「开始打印」出两张纸）**：`job_id` 的「校验 status → 置 pending → 入队」原本跳锁（校验在 `submit_print`、入队在 `_push_job`），两个并发请求都能通过 `RecordConflict` 守卫 → 同一 id 两次入队、同一份文件打两遍，而历史只剩一条记录。现三步收进同一个临界区，并额外判重队列。
 - **上传文件恰好叫 `job.pdf` 时预览必败**：`build_preview` 先拷贝后无条件删原文件，而当上传的就是 `job.pdf`（PDF 直接透传）时，`pdf` 与 `target` 是同一路径 → 唯一副本被删 → pdfinfo 失败 → 用户看到「文件已损坏或不是有效的 PDF」。现跳过同路径删除。
 - **`purge_previews` 弹掉正在使用的 token 锁**：目录超 24h 被回收时，若某请求正在 `apply_settings` 里跑 gs（持锁中），弹掉后新请求会拿到一把**新锁**，两条线程就能同时读改写 `meta.json`。现只回收未持有的锁。
@@ -98,6 +107,7 @@
 ### Security
 
 - 上传体积检查双层化：请求头 `Content-Length` 快速拒绝 + 读流时累计字节数。
+- **发送重试只允许「一个字节都没发出去」的失败**（`sending.SendError.sent`）：KPSL 是无事务裸字节流，已发出部分数据后重连重发等于给打印机“残稿 + 完整稿”，可能重复出纸/错页。已发出数据时立即报错并在消息里带上「已发 N 字节、未自动重试」，不再默默重试。
 - 单次打印的页数/体积/磁盘闸门（见 Added）：没有上限时，一个请求就能把宿主机磁盘写满或把内存吃掉。
 - 多帧图片的帧数与累计像素闸门（见 Added）：Pillow 的单帧像素上限拦不住「多帧 × 单帧上限」。
 

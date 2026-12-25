@@ -17,6 +17,8 @@ from app.config import PAPERS
 from app.errors import JobError, PayloadTooLarge, PreviewExpired, PreviewInvalid
 from app.services import conversion, jobs, preview
 
+log = logging.getLogger(__name__)
+
 router = APIRouter()
 
 _PREVIEW_INTERNAL = "预览生成失败，请稍后重试"
@@ -102,7 +104,7 @@ async def submit_preview(request: Request) -> dict[str, Any]:
     except JobError:
         raise                      # → 400 / 413 全局处理器（错误体 {"error": ...}）
     except Exception:
-        logging.exception("生成预览异常")
+        log.exception("生成预览异常")
         raise HTTPException(500, _PREVIEW_INTERNAL)
     return {**info, "job_id": view["job_id"]}
 
@@ -128,7 +130,7 @@ async def update_preview_settings(token: str, request: Request) -> dict[str, Any
     except JobError:
         raise
     except Exception:
-        logging.exception("就地重渲染预览异常")
+        log.exception("就地重渲染预览异常")
         raise HTTPException(500, _PREVIEW_INTERNAL)
     # 记录同步是一次 SQLite 写：放线程池，别在事件循环里做
     await run_in_threadpool(_sync_preview_record, payload, info.get("range"))
@@ -192,4 +194,4 @@ def _sync_preview_record(payload: dict[str, Any],
         jobs.update_preview_record(job_id, patch)
     except Exception:
         # 记录同步失败不影响预览：历史里最多显示旧参数，打印仍以 meta.json 为权威。
-        logging.warning("同步预览记录失败 job_id=%s", job_id, exc_info=True)
+        log.warning("同步预览记录失败 job_id=%s", job_id, exc_info=True)
