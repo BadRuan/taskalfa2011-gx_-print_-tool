@@ -15,7 +15,13 @@ import uuid
 from typing import Any
 
 from app.config import DATA_DIR, KEEP_DAYS, PAPERS, RASTER_DPI
-from app.errors import JobError
+from app.errors import (
+    JobError,
+    PreviewExpired,
+    PreviewInvalid,
+    RecordConflict,
+    RecordNotFound,
+)
 from app.services import conversion, db, sending
 
 log = logging.getLogger(__name__)
@@ -320,6 +326,31 @@ def count_jobs() -> int:
         return len(_jobs)
 
 
+def _drop_superseded_uploads(workdir: str, record: dict[str, Any] | None) -> None:
+    """Token 打印后的清理：记录只引用 job.pdf，预览阶段落的原始上传已无人引用。
+
+    不做这一步的话，每个「预览→打印」的文件都会在作业目录里留下一份原始上传
+    （最大 300 MB），要等到 KEEP_DAYS（默认 30 天）回收时才消失。
+
+    只删**旧记录自己声明的**文件名（``files``），不用“删掉除 job.pdf 以外的一切”
+    那种写法：后者会连带清掉转换中间产物以外的意外文件，范围不可控。
+    """
+    if not record:
+        return
+    for name in record.get("files") or []:
+        safe = os.path.basename(str(name))
+        if not safe or safe == "job.pdf":
+            continue
+        path = os.path.join(workdir, safe)
+        if not os.path.isfile(path):
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            # 删不掉不影响打印：留下的是磁盘占用，清理线程以后还会再试
+            log.warning("清理预览阶段的原始上传失败: %s", path, exc_info=True)
+
+
 def submit_print(
     fields: dict[str, str], files: list[tuple[str, bytes]], ip: str
 ) -> dict[str, Any]:
@@ -334,14 +365,15 @@ def submit_print(
     if not files and not token:
         raise JobError("没有收到文件")
     job_id = (fields.get("job_id") or "").strip()
+    existing: dict[str, Any] | None = None
     if job_id:
         with _lock:
             existing = _jobs.get(job_id)
         if existing is None:
-            raise JobError("记录不存在，请重新选择文件")
+            raise RecordNotFound("记录不存在，请重新选择文件")
         # 只让未打印记录进入打印流程；done/pending/printing 均为终态或已排队
         if existing.get("status") not in ("unprinted", "error"):
-            raise JobError("该任务已提交或已完成，请勿重复打印")
+            raise RecordConflict("该任务已提交或已完成，请勿重复打印")
     paper = fields.get("paper") if fields.get("paper") in PAPERS else "A4"
     fit = fields.get("fit") in ("1", "true", "on")
     pages = conversion.parse_pages(fields.get("pages"))
@@ -358,10 +390,10 @@ def submit_print(
     per_page: dict[str, Any] = {}  # 逐页覆盖参数（预览 token 路径从 meta 读取）
     if token:
         if not re.match(r"^[0-9a-f]{8,32}$", token):
-            raise JobError("预览标识不合法")
+            raise PreviewInvalid("预览标识不合法")
         pdir = os.path.join(PREVIEW_DIR, token)
         if not os.path.isfile(os.path.join(pdir, "job.pdf")):
-            raise JobError("预览已过期，请重新选择文件")
+            raise PreviewExpired("预览已过期，请重新选择文件")
         try:
             with open(os.path.join(pdir, "meta.json"), "r", encoding="utf-8") as f:
                 meta = json.load(f)
@@ -418,6 +450,7 @@ def submit_print(
         workdir = os.path.join(JOBS_DIR, job["id"])
         os.makedirs(workdir, exist_ok=True)
         shutil.copyfile(src, os.path.join(workdir, "job.pdf"))
+        _drop_superseded_uploads(workdir, existing)
         job["files"] = ["job.pdf"]
         job["file"] = "job.pdf"
         _push_job(job)

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import struct
 import tempfile
 import time
@@ -588,6 +589,74 @@ class DbPaginationTests(unittest.TestCase):
         self.assertIn("pg-all", ids)
 
 
+class DbSchemaTests(unittest.TestCase):
+    """per_page 落库与老库补列（v2.0.2 时期建的 jobs.db 没有该列）。"""
+
+    def test_per_page_round_trip(self):
+        jid = "pp-roundtrip"
+        per_page = {"2": {"rotate": 90, "scale": 80, "fit_to_page": False}}
+        db.save_job({"id": jid, "name": "pp.pdf", "status": "pending",
+                     "created_ts": time.time(), "per_page": per_page})
+        self.addCleanup(_delete_db_jobs, jid)
+        row = next(r for r in db.load_all_jobs() if r["id"] == jid)
+        self.assertEqual(row["per_page"], per_page)
+
+        db.update_job(jid, per_page={"1": {"rotate": 180}})
+        row = next(r for r in db.load_all_jobs() if r["id"] == jid)
+        self.assertEqual(row["per_page"], {"1": {"rotate": 180}})
+
+        # 清空写成 NULL，读出是空 dict：调用方（渲染层）不需要判 None
+        db.update_job(jid, per_page={})
+        row = next(r for r in db.load_all_jobs() if r["id"] == jid)
+        self.assertEqual(row["per_page"], {})
+
+    def test_missing_per_page_reads_as_empty_dict(self):
+        jid = "pp-absent"
+        db.save_job({"id": jid, "name": "pp2.pdf", "status": "done",
+                     "created_ts": time.time()})
+        self.addCleanup(_delete_db_jobs, jid)
+        row = next(r for r in db.load_all_jobs() if r["id"] == jid)
+        self.assertEqual(row["per_page"], {})
+
+    def test_init_db_adds_missing_columns_to_legacy_db(self):
+        """升级路径：老库缺 per_page 时 init_db 补列，且原有数据不丢。"""
+        tmp = tempfile.mkdtemp(prefix="taskalfa-legacy-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "jobs.db")
+        legacy = sqlite3.connect(path)
+        legacy.execute("""CREATE TABLE jobs (
+            id TEXT PRIMARY KEY, name TEXT, size INTEGER DEFAULT 0,
+            copies INTEGER DEFAULT 1, duplex TEXT, paper TEXT, dpi INTEGER,
+            fit INTEGER, rotate INTEGER, pages TEXT, status TEXT, message TEXT,
+            client_ip TEXT, created_ts REAL, finished_ts REAL,
+            kpsl_size INTEGER, file TEXT, files TEXT)""")
+        legacy.execute("INSERT INTO jobs (id, name, status, created_ts) "
+                       "VALUES ('legacy-1', 'old.pdf', 'done', 1.0)")
+        legacy.commit()
+        legacy.close()
+
+        orig = db.DB_PATH
+        db.DB_PATH = path
+        try:
+            db.init_db()
+            conn = db._conn()
+            try:
+                added = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+            finally:
+                conn.close()
+            self.assertIn("per_page", added)
+            rows = db.load_all_jobs()
+            self.assertEqual([r["id"] for r in rows], ["legacy-1"])
+            self.assertEqual(rows[0]["per_page"], {})
+            # 补列后写入带 per_page 的记录不再报 "no column named per_page"
+            db.save_job({"id": "legacy-2", "name": "new.pdf", "status": "pending",
+                         "created_ts": 2.0, "per_page": {"1": {"scale": 50}}})
+            got = next(r for r in db.load_all_jobs() if r["id"] == "legacy-2")
+            self.assertEqual(got["per_page"], {"1": {"scale": 50}})
+        finally:
+            db.DB_PATH = orig
+
+
 class ExpiredIdsTests(unittest.TestCase):
     """留存语义：expired_job_ids 只挑过期 id，DB 行永不删除。"""
 
@@ -738,6 +807,26 @@ class RecordLifecycleTests(unittest.TestCase):
             jobs.submit_print({"job_id": "not-exist"}, [("x.pdf", b"%PDF")],
                               "10.0.0.1")
 
+    def test_token_print_drops_superseded_preview_upload(self):
+        """token 打印后，预览阶段落的原始上传被清理（记录只引用 job.pdf）。"""
+        from app.services.preview import PREVIEW_DIR
+        v = self._submit()
+        workdir = os.path.join(jobs.JOBS_DIR, v["job_id"])
+        self.assertTrue(os.path.isfile(os.path.join(workdir, "batch.pdf")))
+
+        token = "cafe1234"
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "job.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4\n")
+        with open(os.path.join(pdir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "batch.pdf", "size": len(self.files[0][1])}, f)
+        self.addCleanup(shutil.rmtree, pdir, True)
+
+        jobs.submit_print({"job_id": v["job_id"], "token": token}, [], "10.0.0.1")
+        self.assertFalse(os.path.exists(os.path.join(workdir, "batch.pdf")))
+        self.assertTrue(os.path.isfile(os.path.join(workdir, "job.pdf")))
+
     def test_submit_print_reuses_unprinted_record(self):
         from app.services.preview import PREVIEW_DIR
         v = self._submit()
@@ -758,6 +847,16 @@ class RecordLifecycleTests(unittest.TestCase):
         self.assertEqual(job["status"], "pending")
         # 逐页预览设置随打印任务透传，保证所见即所打
         self.assertEqual(job["per_page"], per_page)
+        # 一个文件一条记录：预览登记的 unprinted 记录就地流转，打印不另建新记录
+        self.assertEqual(
+            [j["id"] for j in jobs.list_jobs() if j["name"] == "batch.pdf"],
+            [v["job_id"]],
+        )
+        # 创建时间沿用建档时刻（历史排序不会被“打印时刻”打乱）
+        self.assertEqual(job["created_ts"], v["created_ts"])
+        # 流转结果已落库：重启后仍是同一条，且不再停留在“未打印”
+        row = next(j for j in db.load_all_jobs() if j["id"] == v["job_id"])
+        self.assertEqual(row["status"], "pending")
         with jobs._lock:
             self.assertIn(v["job_id"], jobs._queue)
 

@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished_ts REAL,
     kpsl_size   INTEGER,
     file        TEXT,
-    files       TEXT
+    files       TEXT,
+    per_page    TEXT
 );
 """
 
@@ -44,14 +45,22 @@ CREATE TABLE IF NOT EXISTS jobs (
 _FIELDS = (
     "id", "name", "size", "copies", "duplex", "paper", "dpi",
     "fit", "rotate", "pages", "status", "message", "client_ip",
-    "created_ts", "finished_ts", "kpsl_size", "file", "files",
+    "created_ts", "finished_ts", "kpsl_size", "file", "files", "per_page",
 )
+
+# 建表/升级后必须具备的列（老库缺少的列由 _ensure_columns 用 ALTER TABLE 补）。
+# 顺序即 _SCHEMA 里的列序；新增列时同时改 _SCHEMA、_FIELDS 与这里。
+_COLUMNS = _FIELDS
 
 
 def _conn() -> sqlite3.Connection:
-    """返回一个启用 WAL + foreign_keys 的连接。"""
+    """返回一个启用 WAL 的连接。
+
+    WAL 是**库文件级**的持久属性，`PRAGMA journal_mode=WAL` 只需在 init_db 设一次；
+    以前每条连接都执行一次，等于每次连接都发起一次写事务（每个作业会开 2~3 条），
+    在只有一个写线程的场景里纯属白付 I/O。
+    """
     conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -77,6 +86,16 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
             d["files"] = []
     else:
         d["files"] = []
+    # per_page: '{"2":{...}}' | null → dict（逐页旋转/缩放设置）
+    raw_per_page = d.get("per_page")
+    if raw_per_page:
+        try:
+            parsed = json.loads(raw_per_page)
+            d["per_page"] = parsed if isinstance(parsed, dict) else {}
+        except (json.JSONDecodeError, TypeError):
+            d["per_page"] = {}
+    else:
+        d["per_page"] = {}
     # fit: 0/1 → bool
     d["fit"] = bool(d.get("fit"))
     return d
@@ -105,15 +124,39 @@ def _dict_to_values(job: dict[str, Any]) -> tuple:
         job.get("kpsl_size"),
         job.get("file"),
         json.dumps(files) if files is not None else None,
+        json.dumps(job.get("per_page")) if job.get("per_page") else None,
     )
 
 
+def _ensure_columns(conn: sqlite3.Connection) -> list[str]:
+    """老库补列：返回本次用 ALTER TABLE 新增的列名（新库返回空）。
+
+    `CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，所以 v2.0.2 时期建的
+    jobs.db 没有 `per_page`。没有这一步，升级后每次写入都会
+    `table jobs has no column named per_page` 而整条记录存不进去。
+    （只加列、不删不改：SQLite 的 ALTER TABLE ADD COLUMN 是廉价的 O(1) 操作。）
+    """
+    present = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+    added = []
+    for column in _COLUMNS:
+        if column in present:
+            continue
+        conn.execute("ALTER TABLE jobs ADD COLUMN %s" % column)
+        added.append(column)
+    if added:
+        conn.commit()
+        log.info("_ensure_columns: 已补列 %s", ", ".join(added))
+    return added
+
+
 def init_db() -> None:
-    """建表 + 首次启动时从 jobs.json 导入（一次性迁移）。"""
+    """建表（含老库补列）+ 首次启动时从 jobs.json 导入（一次性迁移）。"""
     conn = _conn()
     try:
+        conn.execute("PRAGMA journal_mode=WAL")      # 库文件级持久设置，设一次即可
         conn.executescript(_SCHEMA)
         conn.commit()
+        _ensure_columns(conn)
         # 检查是否已有数据
         count = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         if count == 0:
@@ -177,6 +220,9 @@ def update_job(job_id: str, **fields: Any) -> None:
         fields["files"] = json.dumps(f) if f is not None else None
     if "fit" in fields:
         fields["fit"] = int(bool(fields["fit"]))
+    if "per_page" in fields:
+        p = fields["per_page"]
+        fields["per_page"] = json.dumps(p) if p else None
 
     set_clause = ", ".join(f"{k} = ?" for k in fields)
     values = list(fields.values()) + [job_id]
