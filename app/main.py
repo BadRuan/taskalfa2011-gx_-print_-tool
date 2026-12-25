@@ -82,6 +82,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     jobs_service.init_storage()
     for target in (jobs_service._worker, printer_service._status_loop, jobs_service._cleanup_loop):
         threading.Thread(target=target, daemon=True, name=target.__name__).start()
+    # LibreOffice 预热放后台线程：冷启动首次 Office 转换慢 3 秒以上（见 conversion.prewarm_libreoffice），
+    # 不能让它阻塞服务就绪，也不能让第一个上传 Office 文档的用户买单。
+    from app.services import conversion as conversion_service
+    threading.Thread(target=conversion_service.prewarm_libreoffice, daemon=True,
+                     name="lo-prewarm").start()
     yield
 
 

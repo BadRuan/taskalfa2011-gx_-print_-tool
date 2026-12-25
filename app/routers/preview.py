@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """/api/preview 预览生成（POST）与页面 PNG 读取（GET）路由。"""
+import asyncio
 import json
 import logging
 import os
@@ -106,10 +107,14 @@ async def submit_preview(request: Request) -> dict[str, Any]:
             rotate = 0
         if rotate not in (0, 90, 180, 270):
             rotate = 0
-        info = await run_in_threadpool(preview.build_preview, files, meta, rotate,
-                                       per_page)
-        view = await run_in_threadpool(jobs.submit_preview_job, record_fields,
-                                       files, deps.reported_ip(record_fields, request))
+        # 预览渲染与建档并行：两者目录/数据互不相干（一个写 PREVIEW_DIR 转 PDF 渲染，
+        # 一个写 JOBS_DIR 存原始上传），串行白白多等一次大文件落盘。
+        # 失败语义不变：任一抛 JobError 都经 gather 原样上浮→ 400/413 全局处理器。
+        info, view = await asyncio.gather(
+            run_in_threadpool(preview.build_preview, files, meta, rotate, per_page),
+            run_in_threadpool(jobs.submit_preview_job, record_fields, files,
+                              deps.reported_ip(record_fields, request)),
+        )
     except JobError:
         raise                      # → 400 / 413 全局处理器（错误体 {"error": ...}）
     except Exception:

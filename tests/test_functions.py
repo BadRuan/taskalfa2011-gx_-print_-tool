@@ -15,7 +15,7 @@ import unittest
 from app import config
 from app.errors import JobError
 from app.services import conversion, db, jobs, preview, printer
-from app.services.preview import PREVIEW_DIR, build_preview
+from app.services.preview import PREVIEW_DIR, build_preview, group_runs, render_preview_page
 
 try:
     from starlette.requests import Request
@@ -1023,6 +1023,122 @@ class PerPageRasterTests(unittest.TestCase):
             self.assertEqual(ConcatRastersTests._count_pages(out), 2)
         finally:
             conversion._run = original
+
+
+class PreviewBatchTests(unittest.TestCase):
+    """预览批量渲染：相同参数的连续页合并为一次 gs 调用，输出与逐页渲染一致。"""
+
+    def test_group_runs_uniform(self):
+        meta = {"rotate": 0, "scale": 100, "fit_to_page": False, "per_page": {}}
+        runs = group_runs(meta, 1, 12)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((runs[0][0], runs[0][1]), (1, 12))
+
+    def test_group_runs_splits_overrides(self):
+        meta = {"rotate": 0, "scale": 100, "fit_to_page": False,
+                "per_page": {"2": {"rotate": 90}, "3": {"rotate": 90},
+                             "5": {"scale": 80}}}
+        runs = group_runs(meta, 1, 6)
+        self.assertEqual([(s, e) for s, e, _ in runs],
+                         [(1, 1), (2, 3), (4, 4), (5, 5), (6, 6)])
+        self.assertEqual(runs[1][2]["rotate"], 90)
+        self.assertEqual(runs[3][2]["scale"], 80)
+
+    def _pdf_payload(self) -> bytes:
+        with open(jobs.make_test_pdf(), "rb") as f:      # 2 页文档
+            return f.read()
+
+    def test_build_preview_batch_matches_per_page(self):
+        """批量路径产物必须与旧逐页路径字节一致（WYSIWYG 不回退）。"""
+        if not (shutil.which("gs") and shutil.which("pdfinfo")):
+            self.skipTest("gs/pdfinfo 不在宿主 PATH（容器里会跑）")
+        payload = self._pdf_payload()
+        info = build_preview([("t.pdf", payload)], {"paper": "A4", "fit": True})
+        pdir = os.path.join(PREVIEW_DIR, info["token"])
+        with tempfile.TemporaryDirectory() as td:
+            for page in (1, 2):
+                ref = os.path.join(td, "ref%d.png" % page)
+                render_preview_page(os.path.join(pdir, "job.pdf"), ref, page,
+                                    "A4", True, 0, 100)
+                with open(ref, "rb") as f1, \
+                        open(os.path.join(pdir, "p%d.png" % page), "rb") as f2:
+                    self.assertEqual(f1.read(), f2.read(), "第 %d 页批量与逐页不一致" % page)
+
+    def test_build_preview_per_page_override_batches(self):
+        """第 2 页单独旋转：分段渲染后两页都存在，且旋转页与不旋转时不同。"""
+        if not (shutil.which("gs") and shutil.which("pdfinfo")):
+            self.skipTest("gs/pdfinfo 不在宿主 PATH（容器里会跑）")
+        payload = self._pdf_payload()
+        plain = build_preview([("t.pdf", payload)], {"paper": "A4", "fit": True})
+        rot = build_preview([("t.pdf", payload)], {"paper": "A4", "fit": True},
+                            per_page={"2": {"rotate": 90}})
+        rdir = os.path.join(PREVIEW_DIR, rot["token"])
+        for name in ("p1.png", "p2.png"):
+            self.assertTrue(os.path.isfile(os.path.join(rdir, name)))
+        # 临时批量产物必须已改名清干净（只剩 p<页码>.png）
+        self.assertEqual(sorted(n for n in os.listdir(rdir) if n.endswith(".png")),
+                         ["p1.png", "p2.png"])
+        def digest(path):
+            import hashlib
+            with open(path, "rb") as f:
+                return hashlib.md5(f.read()).hexdigest()
+        pdir = os.path.join(PREVIEW_DIR, plain["token"])
+        self.assertEqual(digest(os.path.join(pdir, "p1.png")),
+                         digest(os.path.join(rdir, "p1.png")), "未覆盖页应不受影响")
+        self.assertNotEqual(digest(os.path.join(pdir, "p2.png")),
+                            digest(os.path.join(rdir, "p2.png")), "旋转页应与原页不同")
+
+
+class PrewarmTests(unittest.TestCase):
+    """LibreOffice 预热：幂等、无 LO 环境直接返回、失败不抛异常。"""
+
+    def test_prewarm_is_idempotent_and_safe(self):
+        original = conversion._prewarmed
+        conversion._prewarmed = False
+        try:
+            conversion.prewarm_libreoffice()   # 宿主无 LO 时秒回；CI 里真转一次
+            self.assertTrue(conversion._prewarmed or not shutil.which("libreoffice"))
+            conversion.prewarm_libreoffice()   # 第二次必须无操作（不抛、不重跑）
+        finally:
+            conversion._prewarmed = original
+
+
+class FontsConfTests(unittest.TestCase):
+    """公文字体目录与 fontconfig 别名文件的静态检查（不依赖容器环境）。"""
+
+    FONTS_DIR = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "fonts")
+
+    def test_conf_is_wellformed_and_has_key_aliases(self):
+        import xml.etree.ElementTree as ET
+        tree = ET.parse(os.path.join(self.FONTS_DIR, "69-ziti.conf"))
+        text = ET.tostring(tree.getroot(), encoding="unicode")
+        # 关键别名：Windows 字体名 → 已装字体（缺失即「字体显示不准」回归）
+        for pair in (("SimSun", "Noto Serif CJK SC"), ("宋体", "Noto Serif CJK SC"),
+                     ("SimHei", "FZHei-B01"), ("KaiTi", "KaiTi_GB2312"),
+                     ("FangSong", "FangSong_GB2312"),
+                     ("Microsoft YaHei", "Noto Sans CJK SC")):
+            self.assertIn(pair[0], text)
+            self.assertIn(pair[1], text)
+
+    def test_font_files_are_trueType(self):
+        names = sorted(n for n in os.listdir(self.FONTS_DIR) if n.endswith(".ttf"))
+        self.assertGreaterEqual(len(names), 11, "公文字体数量不应减少")
+        for name in names:
+            with open(os.path.join(self.FONTS_DIR, name), "rb") as f:
+                magic = f.read(4)
+            self.assertIn(magic, (b"\x00\x01\x00\x00", b"true", b"OTTO", b"ttcf"),
+                          "%s 不是合法的 TrueType/OpenType 文件" % name)
+
+    def test_dockerfile_installs_fonts(self):
+        """防止后续改动丢了字体安装步骤（镜像里没字体 = 静默回退替换字体）。"""
+        root = os.path.dirname(self.FONTS_DIR)
+        with open(os.path.join(root, "Dockerfile"), encoding="utf-8") as f:
+            dockerfile = f.read()
+        self.assertIn("COPY fonts/*.ttf /usr/share/fonts/ziti/", dockerfile)
+        self.assertIn("/etc/fonts/conf.d/69-ziti.conf", dockerfile)
+        self.assertIn("fc-cache", dockerfile)
+        self.assertIn("google-noto-serif-cjk-fonts", dockerfile)
 
 
 if __name__ == "__main__":
