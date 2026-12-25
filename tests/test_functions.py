@@ -2560,6 +2560,120 @@ class ListJobsTests(unittest.TestCase):
         self.assertEqual(jobs.list_jobs(0), [])
 
 
+class FilterTests(unittest.TestCase):
+    """服务端筛选：语义必须与前端旧逻辑逐项一致（否则“筛了等于没筛”）。"""
+
+    def _job(self, **kw):
+        base = {"id": "f1", "name": "报告.PDF", "status": "done", "paper": "A4",
+                "duplex": "off", "client_ip": "10.0.0.5",
+                "created_ts": time.mktime((2026, 12, 25, 9, 30, 0, 0, 0, -1))}
+        base.update(kw)
+        return base
+
+    def test_empty_filters_pass_everything(self):
+        self.assertTrue(jobs.match_filters(self._job(), None))
+        self.assertTrue(jobs.match_filters(self._job(), {}))
+
+    def test_status_exact(self):
+        self.assertTrue(jobs.match_filters(self._job(status="error"), {"status": "error"}))
+        self.assertFalse(jobs.match_filters(self._job(status="done"), {"status": "error"}))
+
+    def test_date_range_uses_local_calendar_day(self):
+        job = self._job()
+        self.assertTrue(jobs.match_filters(job, {"date_from": "2026-12-25"}))
+        self.assertTrue(jobs.match_filters(job, {"date_to": "2026-12-25"}))
+        self.assertFalse(jobs.match_filters(job, {"date_from": "2026-12-26"}))
+        self.assertFalse(jobs.match_filters(job, {"date_to": "2026-12-24"}))
+        # 晚上 23:30 的记录仍属当天（不能被 UTC 截断到第二天/前一天）
+        late = self._job(created_ts=time.mktime((2026, 12, 25, 23, 30, 0, 0, 0, -1)))
+        self.assertTrue(jobs.match_filters(late, {"date_to": "2026-12-25"}))
+
+    def test_client_ip_is_substring_ci(self):
+        job = self._job(client_ip="10.0.0.5")
+        self.assertTrue(jobs.match_filters(job, {"client_ip": "10.0.0"}))
+        self.assertTrue(jobs.match_filters(job, {"client_ip": " 10.0.0.5 "}), "两端空白应忽略")
+        self.assertFalse(jobs.match_filters(job, {"client_ip": "192.168"}))
+
+    def test_paper_and_duplex_exact(self):
+        job = self._job(paper="A3", duplex="short")
+        self.assertTrue(jobs.match_filters(job, {"paper": "A3", "duplex": "short"}))
+        self.assertFalse(jobs.match_filters(job, {"paper": "A4"}))
+        self.assertFalse(jobs.match_filters(job, {"duplex": "long"}))
+
+    def test_filename_keyword_is_substring_ci(self):
+        job = self._job(name="交接表（完整版）.DOCX")
+        self.assertTrue(jobs.match_filters(job, {"q": "交接表"}))
+        self.assertTrue(jobs.match_filters(job, {"q": "docx"}), "应忽略大小写")
+        self.assertFalse(jobs.match_filters(job, {"q": "合同"}))
+
+    def test_combined_filters_are_anded(self):
+        job = self._job(status="done", paper="A4")
+        self.assertTrue(jobs.match_filters(job, {"status": "done", "paper": "A4"}))
+        self.assertFalse(jobs.match_filters(job, {"status": "done", "paper": "A3"}))
+
+    def test_missing_fields_do_not_crash(self):
+        bare = {"id": "x"}
+        self.assertTrue(jobs.match_filters(bare, {"q": "", "status": "", "client_ip": ""}))
+        self.assertFalse(jobs.match_filters(bare, {"status": "done"}))
+
+
+class ListJobsFilterTests(unittest.TestCase):
+    """list_jobs / count_jobs / distinct_papers 的筛选与分页组合。"""
+
+    def setUp(self):
+        self.ids = ["lf" + uuid.uuid4().hex[:6] for _ in range(6)]
+        rows = [
+            {"id": self.ids[0], "status": "done", "paper": "A4", "duplex": "off",
+             "client_ip": "10.0.0.1", "name": "a.pdf", "created_ts": 1000},
+            {"id": self.ids[1], "status": "done", "paper": "A3", "duplex": "long",
+             "client_ip": "10.0.0.2", "name": "b.pdf", "created_ts": 2000},
+            {"id": self.ids[2], "status": "error", "paper": "A4", "duplex": "off",
+             "client_ip": "10.0.0.1", "name": "c.PDF", "created_ts": 3000},
+            {"id": self.ids[3], "status": "unprinted", "paper": "A5", "duplex": "off",
+             "client_ip": "192.168.0.9", "name": "d.docx", "created_ts": 4000},
+            {"id": self.ids[4], "status": "done", "paper": "A4", "duplex": "short",
+             "client_ip": "10.0.0.3", "name": "e.pdf", "created_ts": 5000},
+            {"id": self.ids[5], "status": "done", "paper": "A4", "duplex": "off",
+             "client_ip": "10.0.0.1", "name": "f.pdf", "created_ts": 6000},
+        ]
+        with jobs._lock:
+            for row in rows:
+                jobs._jobs[row["id"]] = row
+
+    def tearDown(self):
+        with jobs._lock:
+            for jid in self.ids:
+                jobs._jobs.pop(jid, None)
+
+    def _ids(self, **kw):
+        limit = kw.pop("limit", None)
+        offset = kw.pop("offset", 0)
+        rows = jobs.list_jobs(limit, offset, kw or None)
+        return [j["id"] for j in rows if j["id"] in self.ids]
+
+    def test_no_filter_is_descending(self):
+        self.assertEqual(self._ids(), list(reversed(self.ids)))
+
+    def test_filter_then_page(self):
+        # 命中 A4 的有 4 条（ids 5/4/2/0，按时间倒序）
+        self.assertEqual(self._ids(paper="A4"), [self.ids[5], self.ids[4], self.ids[2], self.ids[0]])
+        self.assertEqual(self._ids(paper="A4", limit=2), [self.ids[5], self.ids[4]])
+        self.assertEqual(self._ids(paper="A4", limit=2, offset=2), [self.ids[2], self.ids[0]])
+
+    def test_count_respects_filters(self):
+        self.assertEqual(jobs.count_jobs({"paper": "A4"}), 4)
+        self.assertEqual(jobs.count_jobs({"status": "done"}), 4)
+        self.assertEqual(jobs.count_jobs({"status": "done", "paper": "A4"}), 3)
+        self.assertEqual(jobs.count_jobs({"q": ".pdf"}), 5)
+        self.assertEqual(jobs.count_jobs({"client_ip": "10.0.0.1"}), 3)
+
+    def test_offset_beyond_total_is_empty(self):
+        self.assertEqual(self._ids(paper="A5", limit=25, offset=50), [])
+
+    def test_distinct_papers_is_global_and_sorted(self):
+        self.assertEqual(jobs.distinct_papers(), ["A3", "A4", "A5"])
+
+
 class UpdatePersistenceTests(unittest.TestCase):
     """_update 只把快照交给 SQLite（锁内不做磁盘 I/O）。"""
 

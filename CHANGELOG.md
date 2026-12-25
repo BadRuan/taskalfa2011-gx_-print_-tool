@@ -7,6 +7,10 @@
 
 ### Added
 
+- `/api/jobs` 支持**服务端筛选**：`status`（枚举）/ `paper` / `duplex`（枚举）/ `client_ip`（子串，忽略大小写）/ `q`（文件名子串，忽略大小写）/ `date_from` / `date_to`（`YYYY-MM-DD`，**本地时区日历日**，含当天）。多个条件 AND；非法枚举或日期直接 **400**（不静默返回空结果——静默最坑，用户以为筛过了）。筛选实现为纯内存比对（`jobs.match_filters`），与前端旧逻辑逐项对齐（含“晚上 23:30 仍属当天，不被 UTC 截断”）。
+- `/api/jobs` 响应新增两个字段：`total`（**命中筛选条件**的总条数，以前只在传 `limit` 时给，现在总是返回）与 `papers`（**全库**去重纸张名，供筛选下拉——必须不随筛选收缩，否则筛窄后用户退不回来）。`limit` 仍未仅传时才回显，旧调用方不受影响。
+- 测试：筛选语义 8 条 + 筛选与分页组合 5 条 + HTTP 层筛选/非法值 2 条，共 15 条新用例。
+
 - `app/logging_setup.py` + `config.LOG_LEVEL`（默认 `INFO`）：给 `app` 这一个父 logger 挂 handler 并关掉 `propagate`，让 `logging.info` 真的出现在 `podman logs` 里。uvicorn 只给自己的 logger 挂 handler，root 仍是 WARNING 且无 handler，此前「转换缓存命中」「已摘掉 mso-fit-shape-to-text」「从 SQLite 恢复 N 条」这类 INFO 日志**一条都看不到**（只能看到 warning/exception，恰好都是出事了的分支）。幂等、不动 root、不影响 uvicorn 访问日志；`LOG_LEVEL=WARNING` 即回到旧观感。
 - 测试：发送安全 6 条（部分发送不重试、零字节重试、空数据不重试、文件缺失快速失败、部分写入不丢字节）+ 日志 4 条，共 10 条新用例。
 

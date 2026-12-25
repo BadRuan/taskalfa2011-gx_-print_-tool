@@ -269,7 +269,7 @@ cd ~/Documents/print_server && podman-compose up -d
 | GET | `/` | 已移除（2026-11-30 前后端分离，内置页面删除，恒 404；页面改由 print_vue 提供） |
 | GET | `/api/health` | `{"ok": true}` |
 | GET | `/api/state` | 打印机状态 + 最近作业列表 |
-| GET | `/api/jobs` | 全量打印记录（前端「打印历史」页用） |
+| GET | `/api/jobs` | 打印记录，按创建时间倒序。查询参数（均可选，多个条件 AND）：`limit`(1–1000)/`offset`（分页）、`status`(unprinted/pending/printing/done/error)、`paper`、`duplex`(off/long/short)、`client_ip`（子串，忽略大小写）、`q`（文件名子串，忽略大小写）、`date_from`/`date_to`（`YYYY-MM-DD`，**本地时区日历日**，含当天）。响应 `{jobs, total, papers, offset, limit?}`——`total` 是**命中筛选**的条数、`papers` 是**全库**纸张（供下拉）。非法枚举/日期 → 400；不传任何参数 → 全量（旧行为） |
 | POST | `/api/preview` | multipart：`files`(可多个) / `paper` / `fit`或`fit_to_page` / `pages`（如 `1-4`）/ `rotate`(0/90/180/270) / `scale`(百分数) / `per_page`(逐页 JSON) / `job_id`(复用预览建档记录) → 预览 token + 每页 PNG 地址；页码范围格式错 → 400（来源 IP 由服务端从 XFF 最后一跳判定，不接受前端上报） |
 | GET | `/api/preview/<token>/p<N>.png` | 预览图（灰度 PNG，120dpi，页号=文档真实页号；URL 带 `?v=<rev>` 做缓存失效） |
 | POST | `/api/preview/<token>/settings` | JSON：`paper`/`fit_to_page`(或`fit`)/`pages`/`rotate`/`scale`/`per_page`/`job_id`，就地重渲染（不重传文件），响应与 `POST /api/preview` 同形；token 过期 → 404 `preview_expired` |

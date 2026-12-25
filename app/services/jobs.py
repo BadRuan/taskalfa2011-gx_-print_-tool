@@ -379,16 +379,66 @@ def job_view(job: dict) -> dict:
     return out
 
 
-def list_jobs(limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
-    """按创建时间倒序返回作业列表（可截断/分页），供 /api/state、/api/jobs 查询。
+def _local_day(ts: Any) -> str:
+    """epoch 秒 → 本地日期 YYYY-MM-DD（日期筛选的比对键）。
 
-    两个性能点（历史记录永久保留，_jobs 会随年份线性增长）：
-    1. **排序在锁外**：只在锁内拷一份 list（快照），持锁时间与记录数无关；
+    与前端 `HistoryView.localDate` 同一套语义：按**本机时区**（容器 TZ=Asia/Shanghai）
+    取日历日，不能让 UTC 截断把晚上 8 点以后的记录归到第二天。
+    """
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(float(ts or 0)))
+    except (ValueError, TypeError, OSError):
+        return ""
+
+
+def match_filters(job: dict[str, Any], filters: dict[str, str] | None) -> bool:
+    """作业是否命中筛选条件（服务端筛选的唯一实现，与前端旧逻辑逐项对齐）。
+
+    空值/未传一律视为「不限」。字符串模糊匹配统一 `in` + lower（与前端一致），
+    不用 SQL LIKE，也就不需要处理 `%`/`_` 转义。
+    """
+    if not filters:
+        return True
+    status = filters.get("status")
+    if status and job.get("status") != status:
+        return False
+    day = _local_day(job.get("created_ts"))
+    date_from = filters.get("date_from")
+    if date_from and day < date_from:
+        return False
+    date_to = filters.get("date_to")
+    if date_to and day > date_to:
+        return False
+    ip = (filters.get("client_ip") or "").strip().lower()
+    if ip and ip not in str(job.get("client_ip") or "").lower():
+        return False
+    paper = filters.get("paper")
+    if paper and job.get("paper") != paper:
+        return False
+    duplex = filters.get("duplex")
+    if duplex and job.get("duplex") != duplex:
+        return False
+    keyword = (filters.get("q") or "").strip().lower()
+    if keyword and keyword not in str(job.get("name") or "").lower():
+        return False
+    return True
+
+
+def list_jobs(limit: int | None = None, offset: int = 0,
+              filters: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """按创建时间倒序返回作业列表（可筛选/截断/分页）。
+
+    三个性能点（历史记录永久保留，_jobs 会随年份线性增长）：
+    1. **排序/筛选在锁外**：只在锁内拷一份 list（快照），持锁时间与记录数无关；
     2. **小 limit 用 heapq.nlargest**（O(n log k)：/api/state 每 4 秒轮询只要 30 条，
-       不必把几千条全排一遍）。
+       不必把几千条全排一遍）；
+    3. 筛选是 O(n) 的纯内存比对，比走 SQLite 稳（`_update` 写库失败时内存仍是最新）。
+       n 到十万量级再考虑下沉到 SQL——现在每次请求只有几百微妙。
     """
     with _lock:
         snapshot = list(_jobs.values())
+    if filters:
+        snapshot = [j for j in snapshot if match_filters(j, filters)]
     start = max(0, offset)
     if limit is None:
         return sorted(snapshot, key=lambda j: j.get("created_ts", 0), reverse=True)[start:]
@@ -397,10 +447,23 @@ def list_jobs(limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]
     return ordered[start:start + max(0, limit)]
 
 
-def count_jobs() -> int:
-    """作业总条数（分页时给前端算“共 N 条”）。"""
+def count_jobs(filters: dict[str, str] | None = None) -> int:
+    """作业总条数（分页时给前端算“共 N 条”）；带 filters 时为命中条数。"""
     with _lock:
-        return len(_jobs)
+        if not filters:
+            return len(_jobs)
+        return sum(1 for j in _jobs.values() if match_filters(j, filters))
+
+
+def distinct_papers() -> list[str]:
+    """全库去重纸张名（供「打印历史」的纸张筛选下拉）。
+
+    必须是**全库**而不是当前页：否则筛选后下拉会只剩一个选项，用户再也退不回来看
+    其它纸张。
+    """
+    with _lock:
+        papers = {str(j.get("paper") or "A4") for j in _jobs.values()}
+    return sorted(papers)
 
 
 def _drop_superseded_uploads(workdir: str, record: dict[str, Any] | None) -> None:
