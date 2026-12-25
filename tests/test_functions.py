@@ -13,10 +13,11 @@ import tempfile
 import time
 import unittest
 import uuid
+import zipfile
 
 from app import config
 from app.errors import JobError
-from app.services import conversion, db, jobs, preview, printer
+from app.services import conversion, db, jobs, ooxml, preview, printer
 from app.services.preview import PREVIEW_DIR, build_preview, group_runs, render_preview_page
 
 try:
@@ -1508,6 +1509,237 @@ class FontsConfTests(unittest.TestCase):
         self.assertIn("/etc/fonts/conf.d/69-ziti.conf", dockerfile)
         self.assertIn("fc-cache", dockerfile)
         self.assertIn("google-noto-serif-cjk-fonts", dockerfile)
+
+
+class OoxmlPrepareTests(unittest.TestCase):
+    """页眉/页脚 mso-fit-shape-to-text 预处理（LibreOffice 布局死循环的规避）。
+
+    背景：Word 用 VML 文本框做页脚页码时会带这条私有属性，LibreOffice 把文本框
+    自动增高算进页脚高度，形成「排版→页脚变高→重排→页数变」的循环。实测一份
+    26 页交接表：原文件 58.2s 且**只输出 10 页**（内容被丢），摘掉后可 1.2s 输完
+    26 页。这里护住「只摘该属性、只动页眉页脚、其它字节不动」三条不变量。
+    """
+
+    FOOTER = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              b'<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+              b' xmlns:v="urn:schemas-microsoft-com:vml">'
+              b'<w:p><w:r><w:pict><v:shape id="s1"'
+              b' style="position:absolute;height:144pt;width:144pt;'
+              b'mso-position-horizontal:center;mso-fit-shape-to-text:t;z-index:1;">'
+              b'<v:textbox><w:txbxContent><w:p><w:r><w:t>PAGE</w:t></w:r></w:p>'
+              b'</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p></w:ftr>')
+
+    HEADER = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+              b'<w:p><w:r><w:t>HEAD</w:t></w:r></w:p></w:hdr>')
+
+    DOCUMENT = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                b'<w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="\xe5\xae\x8b\xe4\xbd\x93"/></w:rPr>'
+                b'<w:t>BODY</w:t></w:r></w:p></w:body></w:document>')
+
+    # 不含目标属性的页脚：用于断言「正文里的同名属性不触发预处理」
+    PLAIN_FOOTER = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    b'<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    b'<w:p><w:r><w:t>PLAIN</w:t></w:r></w:p></w:ftr>')
+
+    def _docx(self, path, footer=FOOTER, document=DOCUMENT):
+        """造一个最小 docx（只有 document/header/footer 三个部件）。"""
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
+            z.writestr("word/document.xml", document)
+            z.writestr("word/header1.xml", self.HEADER)
+            z.writestr("word/footer1.xml", footer)
+        return path
+
+    def test_strip_fit_shape_removes_only_target_attr(self):
+        css = "position:absolute;mso-fit-shape-to-text:t;height:144pt;width:144pt;"
+        new, hit = ooxml.strip_fit_shape(css)
+        self.assertTrue(hit)
+        self.assertNotIn("mso-fit-shape-to-text", new)
+        # 其余属性与顺序必须原样保留（不能重排/加空白）
+        self.assertEqual(new, "position:absolute;height:144pt;width:144pt;")
+
+    def test_strip_fit_shape_without_semicolon_and_noop(self):
+        # 属性落在样式末尾、没有结尾分号时也要摘干净
+        new, hit = ooxml.strip_fit_shape("height:144pt;mso-fit-shape-to-text:t")
+        self.assertTrue(hit)
+        self.assertEqual(new, "height:144pt;")
+        same, hit2 = ooxml.strip_fit_shape("height:144pt;width:144pt;")
+        self.assertFalse(hit2)
+        self.assertEqual(same, "height:144pt;width:144pt;")
+
+    def test_prepare_returns_original_when_no_attr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = self._docx(os.path.join(tmp, "plain.docx"), footer=self.PLAIN_FOOTER)
+            use, tmpdir = ooxml.prepare(plain)
+            self.assertEqual(use, plain, "无需预处理时必须原样返回，不复制文件")
+            self.assertIsNone(tmpdir)
+
+    def test_prepare_strips_footer_and_keeps_other_parts_bytewise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._docx(os.path.join(tmp, "in.docx"))
+            use, tmpdir = ooxml.prepare(src)
+            self.assertIsNotNone(tmpdir, "含该属性时必须产出预处理副本")
+            try:
+                self.assertEqual(os.path.basename(use), "conv.docx",
+                                 "基名必须是 conv*：LibreOffice 用它生成 conv.pdf")
+                with zipfile.ZipFile(use) as zout, zipfile.ZipFile(src) as zin:
+                    self.assertNotIn("mso-fit-shape-to-text",
+                                     zout.read("word/footer1.xml").decode())
+                    self.assertIn("mso-position-horizontal:center",
+                                  zout.read("word/footer1.xml").decode(),
+                                  "只摘目标属性，其余样式不能一起丢")
+                    for name in ("word/document.xml", "word/header1.xml",
+                                 "[Content_Types].xml"):
+                        self.assertEqual(zout.read(name), zin.read(name),
+                                         "%s 必须逐字节不变" % name)
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_prepare_never_touches_document_body(self):
+        """正文里的同名属性会真改版式（文字溢出/裁切），绝不能动。"""
+        body = self.DOCUMENT.replace(
+            b'<w:rPr>', b'<w:rPr><w:sz w:val="21"/>', 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._docx(os.path.join(tmp, "body.docx"), document=body)
+            # 正文里塞一条同属性，页脚里没有 → 不得产出副本
+            body2 = body.replace(b"BODY", b'BODY<a style="mso-fit-shape-to-text:t;"/>')
+            src2 = self._docx(os.path.join(tmp, "body2.docx"), document=body2,
+                              footer=self.PLAIN_FOOTER)
+            use, tmpdir = ooxml.prepare(src2)
+            self.assertEqual(use, src2, "正文中的该属性不触发预处理")
+            self.assertIsNone(tmpdir)
+
+    def test_prepare_survives_broken_or_foreign_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 扩展名是 .docx 但内容不是 zip：按原文件走，不能抛
+            broken = os.path.join(tmp, "broken.docx")
+            with open(broken, "wb") as f:
+                f.write(b"not a zip at all")
+            self.assertEqual(ooxml.prepare(broken), (broken, None))
+            # 二进制 .doc 不在预处理范围
+            legacy = os.path.join(tmp, "old.doc")
+            with open(legacy, "wb") as f:
+                f.write(b"\xd0\xcf\x11\xe0binary")
+            self.assertEqual(ooxml.prepare(legacy), (legacy, None))
+
+    def test_prepare_truncated_zip_degrades(self):
+        """半个 zip（上传中断/损坏）也要降级成原文件直转，而不是 500。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._docx(os.path.join(tmp, "full.docx"))
+            cut = os.path.join(tmp, "cut.docx")
+            with open(src, "rb") as f:
+                data = f.read()
+            with open(cut, "wb") as f:
+                f.write(data[:len(data) // 3])
+            use, tmpdir = ooxml.prepare(cut)
+            self.assertIsNone(tmpdir)
+            self.assertEqual(use, cut)
+
+    def test_to_pdf_uses_preprocessed_copy(self):
+        """to_pdf 必须把预处理副本交给 LibreOffice（回归：别绕开 ooxml.prepare）。"""
+        seen = []
+        original_run = conversion._run
+        original_fetch = conversion.cache_fetch
+        original_store = conversion.cache_store
+
+        def fake_run(cmd, timeout=600):
+            seen.append(cmd)
+            # 模拟 LibreOffice 产出 conv.pdf
+            outdir = cmd[cmd.index("--outdir") + 1]
+            src = cmd[-1]
+            with open(os.path.join(outdir, "conv.pdf"), "wb") as f:
+                f.write(b"%PDF-1.4 fake " + src.encode())
+            return b""
+
+        conversion._run = fake_run
+        conversion.cache_fetch = lambda key, dest: False   # 走真实转换分支
+        conversion.cache_store = lambda key, pdf: None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                src = self._docx(os.path.join(tmp, "in.docx"))
+                pdf = conversion.to_pdf(src, tmp)
+                self.assertTrue(os.path.isfile(pdf))
+        finally:
+            conversion._run = original_run
+            conversion.cache_fetch = original_fetch
+            conversion.cache_store = original_store
+        self.assertEqual(len(seen), 1)
+        given = seen[0][-1]
+        self.assertNotEqual(given, src, "交给了 LO 原始文件说明预处理没生效")
+        self.assertEqual(os.path.basename(given), "conv.docx")
+
+
+class ConvCacheTests(unittest.TestCase):
+    """转换缓存：同一份文件重复转换不再进 LibreOffice。"""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="convcache-")
+        self._old_dir = conversion.CONV_CACHE_DIR
+        conversion.CONV_CACHE_DIR = os.path.join(self._tmp, "cache")
+
+    def tearDown(self):
+        conversion.CONV_CACHE_DIR = self._old_dir
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _file(self, name, payload):
+        path = os.path.join(self._tmp, name)
+        with open(path, "wb") as f:
+            f.write(payload)
+        return path
+
+    def test_key_depends_on_content_and_schema(self):
+        a = self._file("a.docx", b"same")
+        b = self._file("b.docx", b"same")
+        c = self._file("c.docx", b"other")
+        self.assertEqual(conversion.conv_cache_key(a), conversion.conv_cache_key(b),
+                         "键只看内容，不看文件名")
+        self.assertNotEqual(conversion.conv_cache_key(a), conversion.conv_cache_key(c))
+        before = conversion.conv_cache_key(a)
+        old = conversion.CONV_CACHE_SCHEMA
+        conversion.CONV_CACHE_SCHEMA = old + 1
+        try:
+            self.assertNotEqual(conversion.conv_cache_key(a), before,
+                                "schema 升级必须让旧产物失效")
+        finally:
+            conversion.CONV_CACHE_SCHEMA = old
+
+    def test_fetch_miss_then_hit_roundtrip(self):
+        key = "abc123-%d-test" % conversion.CONV_CACHE_SCHEMA
+        dest = os.path.join(self._tmp, "conv.pdf")
+        self.assertFalse(conversion.cache_fetch(key, dest), "空缓存必须未命中")
+        src = self._file("out.pdf", b"%PDF-1.4 payload")
+        conversion.cache_store(key, src)
+        self.assertTrue(conversion.cache_fetch(key, dest))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"%PDF-1.4 payload")
+
+    def test_oversized_product_is_not_cached(self):
+        old = conversion.CONV_CACHE_MAX_BYTES
+        conversion.CONV_CACHE_MAX_BYTES = 8
+        try:
+            src = self._file("big.pdf", b"%PDF-1.4 way too big")
+            conversion.cache_store("big-1-x", src)
+            self.assertFalse(os.path.exists(conversion._cache_path("big-1-x")),
+                             "超限产物不入缓存（占盘无收益）")
+        finally:
+            conversion.CONV_CACHE_MAX_BYTES = old
+
+    def test_purge_drops_stale_entries_only(self):
+        fresh = self._file("f.pdf", b"%PDF-1.4 fresh")
+        stale = self._file("s.pdf", b"%PDF-1.4 stale")
+        conversion.cache_store("fresh-1-x", fresh)
+        conversion.cache_store("stale-1-x", stale)
+        old_time = time.time() - 40 * 86400
+        os.utime(conversion._cache_path("stale-1-x"), (old_time, old_time))
+        conversion.purge_conv_cache(30)
+        self.assertTrue(os.path.isfile(conversion._cache_path("fresh-1-x")))
+        self.assertFalse(os.path.isfile(conversion._cache_path("stale-1-x")))
+
+    def test_purge_tolerates_missing_dir(self):
+        conversion.CONV_CACHE_DIR = os.path.join(self._tmp, "nope")
+        conversion.purge_conv_cache(30)   # 不得抛错
 
 
 if __name__ == "__main__":

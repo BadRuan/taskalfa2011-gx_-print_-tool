@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """文档转换服务（从 app/server.py 平移）：转 PDF、光栅化、KPSL 打包、页码/份数解析。"""
+import hashlib
 import logging
 import os
 import re
@@ -8,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 from typing import Any
 
@@ -34,6 +36,7 @@ from app.config import (
     SUPPORTED_EXTENSIONS,
 )
 from app.errors import JobError
+from app.services import ooxml
 
 # Pillow 解压炸弹护栏：必须在 Image.open 之前设，Pillow 在 open() 时就会检查。
 # 上限见 config.MAX_IMAGE_PIXELS（A3@600dpi 约 3400 万像素，留了近 6 倍余量）。
@@ -115,24 +118,149 @@ def to_pdf(src: str, outdir: str) -> str:
         raise JobError("不支持的文件格式：%s" % ext)
     out = os.path.join(outdir, "conv.pdf")
     prof = "file://" + os.path.join(DATA_DIR, ".lo")
+    # 缓存：同一份文件重复转换（预览 token 过期后重传、多人打同一份表、重印）
+    # 不必再让 LibreOffice 重排一次。
+    key = conv_cache_key(src)
+    if cache_fetch(key, out):
+        logging.info("转换缓存命中：%s", os.path.basename(src))
+        return out
+    # 预处理：摘掉页眉/页脚里的 mso-fit-shape-to-text。Word 用它做页脚页码文本框，
+    # LibreOffice 会因此反复重排（实测 58s → 2.2s，且旧实现会丢掉大半页数），
+    # 详见 app/services/ooxml.py。
+    use, tmpdir = ooxml.prepare(src)
     try:
         with _lo_lock:
             _run(["libreoffice", "--headless", "--norestore",
                   "-env:UserInstallation=" + prof,
-                  "--convert-to", "pdf", "--outdir", outdir, src], timeout=600)
+                  "--convert-to", "pdf", "--outdir", outdir, use], timeout=600)
     except Exception:
         logging.exception("libreoffice 转换异常")  # 真实原因进容器日志
         # 容错：libreoffice 偶发非零退出但仍可能已产出 PDF，先看产物再定
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
     if os.path.exists(out):
+        cache_store(key, out)
         return out
     for name in os.listdir(outdir):
         if name.lower().endswith(".pdf"):
-            return os.path.join(outdir, name)
+            found = os.path.join(outdir, name)
+            cache_store(key, found)
+            return found
     # 旧实现这里吞掉 libreoffice 的错误只抛 "convert failed"，日志里看不到根因
     raise JobError("文档转换失败：该文件格式暂不支持或文件已损坏")
 
 
 _prewarmed = False
+
+
+# ---------------------------------------------------------------- 转换缓存
+#
+# 同一个文件重复出现时（预览 token 过期后重新上传、同一份表多人打印、重印），
+# 没必要再让 LibreOffice 重排一次：转换结果只取决于文件字节与转换器版本，是
+# 不可变的。缓存命中直接拷成品，实测 1.24s → 0.01s。
+#
+# 键 = 文件 sha256 + schema + LibreOffice 版本：镜像重建换了 LO、或改了本文件的
+# 转换逻辑（预清洗/参数）时必须让旧产物失效，否则会把旧渲染当成新结果。
+CONV_CACHE_DIR = os.path.join(DATA_DIR, "conv-cache")
+CONV_CACHE_SCHEMA = 1
+# 超过该体积的产物不入缓存：一次 300MB 上传的 PDF 可能上百 MB，缓存收益小、占盘大。
+CONV_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+_lo_version: str | None = None
+
+
+def libreoffice_version() -> str:
+    """LibreOffice 版本串（进缓存键）；拿不到时退化成 "unknown"（不阻断转换）。"""
+    global _lo_version
+    if _lo_version is None:
+        try:
+            out = subprocess.run(["libreoffice", "--version"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=30).stdout
+            _lo_version = out.decode("utf-8", "replace").strip().split()[-1] or "unknown"
+        except Exception:
+            _lo_version = "unknown"
+    return _lo_version
+
+
+def _file_digest(path: str) -> str:
+    """文件内容的 SHA-256（流式，不整文件进内存）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def conv_cache_key(src: str) -> str:
+    """转换缓存键：内容哈希 + schema + LO 版本。"""
+    try:
+        return "%s-%d-%s" % (_file_digest(src), CONV_CACHE_SCHEMA, libreoffice_version())
+    except OSError:
+        return ""
+
+
+def _cache_path(key: str) -> str:
+    """缓存文件路径（按前两位分桶，避免单目录堆几十万个文件）。"""
+    safe = re.sub(r"[^0-9a-zA-Z._-]", "_", key)
+    return os.path.join(CONV_CACHE_DIR, safe[:2], safe + ".pdf")
+
+
+def cache_fetch(key: str, dest: str) -> bool:
+    """命中则把缓存产物拷到 dest，返回是否命中；任何异常都当未命中。"""
+    if not key:
+        return False
+    src = _cache_path(key)
+    try:
+        if not os.path.isfile(src):
+            return False
+        # 刷新 mtime：清理按「最后使用时间」回收，常用的转换不该过期
+        os.utime(src, None)
+        shutil.copyfile(src, dest)
+        return True
+    except Exception:
+        logging.warning("转换缓存读取失败（降级为直接转换）：%s", key, exc_info=True)
+        return False
+
+
+def cache_store(key: str, pdf: str) -> None:
+    """把转换产物写入缓存（临时名 + os.replace 原子落盘）。失败只记日志。"""
+    if not key:
+        return
+    try:
+        if os.path.getsize(pdf) > CONV_CACHE_MAX_BYTES:
+            return
+        target = _cache_path(key)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = target + ".tmp.%d" % os.getpid()
+        shutil.copyfile(pdf, tmp)
+        os.replace(tmp, target)
+    except Exception:
+        logging.warning("转换缓存写入失败（不影响本次转换）：%s", key, exc_info=True)
+
+
+def purge_conv_cache(keep_days: int) -> None:
+    """回收长期未命中的转换产物（按 mtime，命中会刷新）。"""
+    if not os.path.isdir(CONV_CACHE_DIR):
+        return
+    deadline = time.time() - keep_days * 86400
+    for bucket in os.listdir(CONV_CACHE_DIR):
+        bpath = os.path.join(CONV_CACHE_DIR, bucket)
+        if not os.path.isdir(bpath):
+            continue
+        for name in os.listdir(bpath):
+            path = os.path.join(bpath, name)
+            try:
+                if os.path.getmtime(path) < deadline:
+                    os.remove(path)
+            except OSError:
+                pass
+        try:
+            if not os.listdir(bpath):
+                os.rmdir(bpath)
+        except OSError:
+            pass
 
 
 def prewarm_libreoffice() -> None:
@@ -147,6 +275,8 @@ def prewarm_libreoffice() -> None:
     if _prewarmed or not shutil.which("libreoffice"):
         return
     _prewarmed = True
+    # 缓存键含 LO 版本；在这里（后台线程）先探一次，首次转换不再付这次子进程开销。
+    libreoffice_version()
     # 非阻塞：用户转换在跑就不预热（预热是纯优化，绝不让请求排队等它）
     if not _lo_lock.acquire(blocking=False):
         logging.info("已有 LibreOffice 转换在跑，跳过预热")

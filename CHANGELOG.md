@@ -7,6 +7,10 @@
 
 ### Added
 
+- **文档转换缓存**（`conversion.conv_cache_key` / `cache_fetch` / `cache_store` / `purge_conv_cache`）：以「文件内容 SHA-256 + 缓存 schema + LibreOffice 版本」为键，把 Office 文档转出的 PDF 落到 `DATA_DIR/conv-cache/<前两位>/<键>.pdf`。同一份文件重复出现（预览 token 过期后重传同一文件、多人打印同一份表、重印）不再进 LibreOffice：实测该文档 1.24s → **0.000s**（拷贝 864KB 成品）。产物超过 32MB 不入缓存；命中即刷新 mtime，`jobs._cleanup` 按 `KEEP_DAYS` 回收长期未命中的条目。键里带 LibreOffice 版本与 schema，镜像重建换了 LO 或改了转换逻辑都不会复用旧产物。
+- `app/services/ooxml.py`：LibreOffice 输入预清洗，摘掉页眉/页脚部件里 Word 私有属性 `mso-fit-shape-to-text`（详意见 Changed）；预处理副本以 `conv*` 命名放在临时目录（LibreOffice 用输入基名生成输出名，调用方等的是 `conv.pdf`），用完即删，任何异常都降级为「原文件直转」。
+- 测试：预处理 7 项（只摘目标属性、其余样式与其它部件逐字节不变、正文同名属性不触发、坏/截断 zip 与二进制 .doc 降级、`to_pdf` 确实把副本交给 LO）+ 缓存 5 项（键只看内容、schema 失效、读写往返、超限不入库、按 mtime 回收、目录缺失不抛），共 12 条新回归用例。
+
 - 上传扩展名白名单：`config.SUPPORTED_EXTENSIONS` 收拢 PDF / PS / Office / 图片四类，非白名单文件在进 ghostscript 或 LibreOffice 之前即返回 400 中文提示（`conversion.check_extension`）；不再把任意扩展名交给复杂解析器。
 - Pillow 解压炸弹护栏：`config.MAX_IMAGE_PIXELS`（2 亿像素）在 `Image.open` 前生效，超大图片返回 400 而非把内存吃完。
 - `/api/jobs` 支持可选分页：`?limit=&offset=`（`limit` 上限 1000），分页时额外返回 `total`/`limit`/`offset`；**不传 `limit` 时行为与旧版完全一致**（全量、无 `total` 键）。
@@ -31,6 +35,15 @@
 
 ### Changed
 
+- **docx 文档转换提速 30 倍以上（58.2s → 1.24s），预览端到端 60.1s → 1.95s**。根因是 Word 用 VML 文本框做页脚页码时带 `mso-fit-shape-to-text:t`（「调整形状以适应文字」），LibreOffice 把它映射成 TextFrame 自动增高，而文本框在页眉/页脚里时形状高度参与页面可用高度，于是形成「排版 → 页脚变高 → 重排 → 页数变化 → NUMPAGES 失效 → 再重排」的布局死循环。现在转换前由 `ooxml.prepare` 把这一个属性摘掉，版式、字号、位置都不变（页脚文本按文本框原尺寸渲染）。实测（10 页/66KB 交接表，实际 26 页）：
+
+  | 路径 | 转换耗时 | 预览端到端 |
+  |---|---|---|
+  | 修复前 | 58.2s | 60.1s |
+  | 修复后首次 | 1.24s | 1.95s |
+  | 修复后命中缓存 | 0.00s | 0.35s |
+
+  只摘页眉/页脚里的该属性：正文（`word/document.xml`）里的「适应文字」是会真改版式的属性（摘掉会让文字溢出/裁切），一律不动。老式二进制 .doc/.xls/.ppt 不是 zip，原样交给 LibreOffice。
 - **预览渲染改为批量**：旧实现每页起一个 gs 进程并用 `-dFirstPage=N -dLastPage=N` 单页渲染，每个进程重新解析整份 PDF（12 页文档解析 12 遍）；现由 `preview.group_runs` 把 effective 参数相同的连续页合并为一次 gs 调用（`%d` 输出再改名为绝对页号），12 页合成文档 1.50s → 0.57s 且输出字节一致，端到端 `POST /api/preview` 12 页 PDF 0.89s；有 per_page 逐页差异时按差异边界分段、段内仍批量，WYSIWYG 语义不变。
 - `POST /api/preview` 的预览生成与记录建档并行：`build_preview` 与 `submit_preview_job` 目录/数据互不相干，改 `asyncio.gather(return_exceptions=True)` 并发跑线程池，大文件省一次串行落盘；渲染失败时等建档落地后回滚（见 Fixed）。
 - LibreOffice 转换全局串行（`conversion._lo_lock`）：同一 UserInstallation 不允许多个 soffice 进程，预热线程/并发上传/用户转换不再互踩；预热用非阻塞获取，用户请求绝不排队等预热。
@@ -46,6 +59,8 @@
 
 ### Fixed
 
+- **修复长文档被静默截断**（比慢更严重）：布局死循环里 LibreOffice 会放弃并只导出已排好的前几页——同一份文档修复前输出 **10 页**（`/api/preview` 也报 `pages: 10`），修复后输出 **26 页**，正文文本量 14KB vs 37KB。也就是说此前打印这份交接表会**丢掉 16 页**（含「本表一式肆份…」结尾页），用户拿到的纸是残缺的。
+- **修复页脚页码不渲染**：同一路径下 LibreOffice 最终没能画出页脚文本框，出纸没有「第 X 页 共 Y 页」；摘掉该属性后页脚正常，页码（`PAGE` 字段）与总页数（`NUMPAGES`）都正确。
 - 就地重渲染的 `meta.json` 改为**原子写**（临时文件 + `os.replace`）：进程中断时不会留下半份 JSON，否则该预览会直接变成「已过期」。
 - 批量渲染的临时文件（`b<起始页>_<序号>.png`）改为 `finally` 清理：gs 失败或改名缺文件时不再残留，避免下次同名起始页渲染把陈旧图当成新产物。
 - 预览目录清理时顺带回收该 token 的渲染锁，长期运行不再让锁表只增不减。

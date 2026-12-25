@@ -92,6 +92,8 @@ def _cleanup() -> None:
     # lazy import（裁定①）：preview 顶层依赖 jobs，顶层互 import 会成环，函数级破环。
     from app.services.preview import purge_previews
     purge_previews()                  # 纯文件系统操作，放锁外
+    # 转换缓存按「最后命中时间」回收（命中会刷新 mtime，常用的不该过期）。
+    conversion.purge_conv_cache(KEEP_DAYS)
 
 
 def _cleanup_loop() -> None:
