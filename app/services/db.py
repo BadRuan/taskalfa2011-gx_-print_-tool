@@ -207,15 +207,6 @@ def load_all_jobs(limit: int | None = None, offset: int = 0) -> list[dict[str, A
         conn.close()
 
 
-def count_jobs() -> int:
-    """作业总条数（分页时给前端算“共 N 条”）。"""
-    conn = _conn()
-    try:
-        return int(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
-    finally:
-        conn.close()
-
-
 def expired_job_ids(keep_days: int = KEEP_DAYS) -> list[str]:
     """返回原始文件需要回收的过期记录 id；不删除任何 DB 行。
 

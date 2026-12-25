@@ -541,6 +541,33 @@ class CleanupTests(unittest.TestCase):
                 jobs._jobs.pop(jid, None)
 
 
+class DbPaginationTests(unittest.TestCase):
+    """存储层分页能力（db.load_all_jobs 的 limit/offset）。"""
+
+    def _seed(self, jid: str, ts: float) -> None:
+        db.save_job({"id": jid, "name": jid + ".pdf", "status": "done",
+                     "created_ts": ts, "size": 1})
+        self.addCleanup(_delete_db_jobs, jid)
+
+    def test_limit_and_offset(self):
+        base = time.time()
+        ids = ["pg-%d" % i for i in range(4)]
+        for i, jid in enumerate(ids):
+            self._seed(jid, base + i)
+        # 倒序：最新的排最前
+        page1 = db.load_all_jobs(limit=2, offset=0)
+        page2 = db.load_all_jobs(limit=2, offset=2)
+        self.assertEqual([r["id"] for r in page1], ["pg-3", "pg-2"])
+        self.assertEqual([r["id"] for r in page2], ["pg-1", "pg-0"])
+        # 两页不重叠
+        self.assertFalse({r["id"] for r in page1} & {r["id"] for r in page2})
+
+    def test_no_limit_returns_all(self):
+        self._seed("pg-all", time.time())
+        ids = [r["id"] for r in db.load_all_jobs()]
+        self.assertIn("pg-all", ids)
+
+
 class ExpiredIdsTests(unittest.TestCase):
     """留存语义：expired_job_ids 只挑过期 id，DB 行永不删除。"""
 
