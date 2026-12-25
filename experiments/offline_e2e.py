@@ -254,8 +254,12 @@ def main():
         print("e2e 服务健康检查通过 (:%d)" % APP_PORT)
 
         # 容器内跑全量单测（gs/pdfinfo/libreoffice 都在，skip 会真正执行）
-        p = subprocess.run("tar -C %s --exclude=__pycache__ -cf - tests" % ROOT,
-                           shell=True, stdout=subprocess.PIPE)
+        # tests 之外还要带上 fonts/ 与 Dockerfile：字体静态检查用例要在容器里
+        # 读仓库里的字体文件与 Dockerfile（镜像里字体装在 /usr/share/fonts，
+        # 与仓库路径不同），少了它们是 3 条必然失败的假红。
+        p = subprocess.run(
+            "tar -C %s --exclude=__pycache__ -cf - tests fonts Dockerfile" % ROOT,
+            shell=True, stdout=subprocess.PIPE)
         sh(["podman", "exec", "-i", E2E_NAME, "tar", "-C", "/app", "-xf", "-"],
            input_bytes=p.stdout)
         rc, out = sh(["podman", "exec", E2E_NAME, "python3", "-m", "unittest",

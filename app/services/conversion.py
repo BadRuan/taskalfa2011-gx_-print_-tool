@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """文档转换服务（从 app/server.py 平移）：转 PDF、光栅化、KPSL 打包、页码/份数解析。"""
+import hashlib
 import logging
+import math
+import mmap
 import os
 import re
 import shutil
@@ -8,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 from typing import Any
 
@@ -23,7 +27,11 @@ from app.config import (
     FILTER,
     IMAGEABLE,
     IMAGE_EXTENSIONS,
+    MAX_IMAGE_FRAMES,
     MAX_IMAGE_PIXELS,
+    MAX_IMAGE_TOTAL_PIXELS,
+    MAX_PRINT_PAGES,
+    MAX_RASTER_BYTES,
     OFFICE_EXTENSIONS,
     PAGES_RE,
     PAGE_MARGIN,
@@ -34,6 +42,7 @@ from app.config import (
     SUPPORTED_EXTENSIONS,
 )
 from app.errors import JobError
+from app.services import ooxml
 
 # Pillow 解压炸弹护栏：必须在 Image.open 之前设，Pillow 在 open() 时就会检查。
 # 上限见 config.MAX_IMAGE_PIXELS（A3@600dpi 约 3400 万像素，留了近 6 倍余量）。
@@ -81,8 +90,18 @@ def _image_to_pdf(src: str, outdir: str) -> str:
     out = os.path.join(outdir, "conv.pdf")
     try:
         img = Image.open(src)
-        frames = [ImageOps.exif_transpose(f.copy()).convert("RGB")
-                  for f in ImageSequence.Iterator(img)]
+        # 逐帧累加像素预算，而不再把所有帧一次解码进内存：
+        # 多页 TIFF/GIF 每帧都要 ``copy()+convert("RGB")``（600 dpi A3 单帧约 100 MB），
+        # 旧实现只靠 Pillow 的**单帧**像素上限，300 MB 上传额度内就能把内存吃干。
+        frames = []
+        total_pixels = 0
+        for frame in ImageSequence.Iterator(img):
+            total_pixels += frame.width * frame.height
+            if len(frames) >= MAX_IMAGE_FRAMES:
+                raise JobError("图片页数过多（超过 %d 页），请拆分后再上传" % MAX_IMAGE_FRAMES)
+            if total_pixels > MAX_IMAGE_TOTAL_PIXELS:
+                raise JobError("图片像素总量过大，请缩小分辨率或拆分后再上传")
+            frames.append(ImageOps.exif_transpose(frame.copy()).convert("RGB"))
         if not frames:
             frames = [img.convert("RGB")]
         frames[0].save(out, save_all=True, append_images=frames[1:], resolution=300)
@@ -115,24 +134,149 @@ def to_pdf(src: str, outdir: str) -> str:
         raise JobError("不支持的文件格式：%s" % ext)
     out = os.path.join(outdir, "conv.pdf")
     prof = "file://" + os.path.join(DATA_DIR, ".lo")
+    # 缓存：同一份文件重复转换（预览 token 过期后重传、多人打同一份表、重印）
+    # 不必再让 LibreOffice 重排一次。
+    key = conv_cache_key(src)
+    if cache_fetch(key, out):
+        logging.info("转换缓存命中：%s", os.path.basename(src))
+        return out
+    # 预处理：摘掉页眉/页脚里的 mso-fit-shape-to-text。Word 用它做页脚页码文本框，
+    # LibreOffice 会因此反复重排（实测 58s → 2.2s，且旧实现会丢掉大半页数），
+    # 详见 app/services/ooxml.py。
+    use, tmpdir = ooxml.prepare(src)
     try:
         with _lo_lock:
             _run(["libreoffice", "--headless", "--norestore",
                   "-env:UserInstallation=" + prof,
-                  "--convert-to", "pdf", "--outdir", outdir, src], timeout=600)
+                  "--convert-to", "pdf", "--outdir", outdir, use], timeout=600)
     except Exception:
         logging.exception("libreoffice 转换异常")  # 真实原因进容器日志
         # 容错：libreoffice 偶发非零退出但仍可能已产出 PDF，先看产物再定
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
     if os.path.exists(out):
+        cache_store(key, out)
         return out
     for name in os.listdir(outdir):
         if name.lower().endswith(".pdf"):
-            return os.path.join(outdir, name)
+            found = os.path.join(outdir, name)
+            cache_store(key, found)
+            return found
     # 旧实现这里吞掉 libreoffice 的错误只抛 "convert failed"，日志里看不到根因
     raise JobError("文档转换失败：该文件格式暂不支持或文件已损坏")
 
 
 _prewarmed = False
+
+
+# ---------------------------------------------------------------- 转换缓存
+#
+# 同一个文件重复出现时（预览 token 过期后重新上传、同一份表多人打印、重印），
+# 没必要再让 LibreOffice 重排一次：转换结果只取决于文件字节与转换器版本，是
+# 不可变的。缓存命中直接拷成品，实测 1.24s → 0.01s。
+#
+# 键 = 文件 sha256 + schema + LibreOffice 版本：镜像重建换了 LO、或改了本文件的
+# 转换逻辑（预清洗/参数）时必须让旧产物失效，否则会把旧渲染当成新结果。
+CONV_CACHE_DIR = os.path.join(DATA_DIR, "conv-cache")
+CONV_CACHE_SCHEMA = 1
+# 超过该体积的产物不入缓存：一次 300MB 上传的 PDF 可能上百 MB，缓存收益小、占盘大。
+CONV_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+_lo_version: str | None = None
+
+
+def libreoffice_version() -> str:
+    """LibreOffice 版本串（进缓存键）；拿不到时退化成 "unknown"（不阻断转换）。"""
+    global _lo_version
+    if _lo_version is None:
+        try:
+            out = subprocess.run(["libreoffice", "--version"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=30).stdout
+            _lo_version = out.decode("utf-8", "replace").strip().split()[-1] or "unknown"
+        except Exception:
+            _lo_version = "unknown"
+    return _lo_version
+
+
+def _file_digest(path: str) -> str:
+    """文件内容的 SHA-256（流式，不整文件进内存）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def conv_cache_key(src: str) -> str:
+    """转换缓存键：内容哈希 + schema + LO 版本。"""
+    try:
+        return "%s-%d-%s" % (_file_digest(src), CONV_CACHE_SCHEMA, libreoffice_version())
+    except OSError:
+        return ""
+
+
+def _cache_path(key: str) -> str:
+    """缓存文件路径（按前两位分桶，避免单目录堆几十万个文件）。"""
+    safe = re.sub(r"[^0-9a-zA-Z._-]", "_", key)
+    return os.path.join(CONV_CACHE_DIR, safe[:2], safe + ".pdf")
+
+
+def cache_fetch(key: str, dest: str) -> bool:
+    """命中则把缓存产物拷到 dest，返回是否命中；任何异常都当未命中。"""
+    if not key:
+        return False
+    src = _cache_path(key)
+    try:
+        if not os.path.isfile(src):
+            return False
+        # 刷新 mtime：清理按「最后使用时间」回收，常用的转换不该过期
+        os.utime(src, None)
+        shutil.copyfile(src, dest)
+        return True
+    except Exception:
+        logging.warning("转换缓存读取失败（降级为直接转换）：%s", key, exc_info=True)
+        return False
+
+
+def cache_store(key: str, pdf: str) -> None:
+    """把转换产物写入缓存（临时名 + os.replace 原子落盘）。失败只记日志。"""
+    if not key:
+        return
+    try:
+        if os.path.getsize(pdf) > CONV_CACHE_MAX_BYTES:
+            return
+        target = _cache_path(key)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = target + ".tmp.%d" % os.getpid()
+        shutil.copyfile(pdf, tmp)
+        os.replace(tmp, target)
+    except Exception:
+        logging.warning("转换缓存写入失败（不影响本次转换）：%s", key, exc_info=True)
+
+
+def purge_conv_cache(keep_days: int) -> None:
+    """回收长期未命中的转换产物（按 mtime，命中会刷新）。"""
+    if not os.path.isdir(CONV_CACHE_DIR):
+        return
+    deadline = time.time() - keep_days * 86400
+    for bucket in os.listdir(CONV_CACHE_DIR):
+        bpath = os.path.join(CONV_CACHE_DIR, bucket)
+        if not os.path.isdir(bpath):
+            continue
+        for name in os.listdir(bpath):
+            path = os.path.join(bpath, name)
+            try:
+                if os.path.getmtime(path) < deadline:
+                    os.remove(path)
+            except OSError:
+                pass
+        try:
+            if not os.listdir(bpath):
+                os.rmdir(bpath)
+        except OSError:
+            pass
 
 
 def prewarm_libreoffice() -> None:
@@ -147,6 +291,8 @@ def prewarm_libreoffice() -> None:
     if _prewarmed or not shutil.which("libreoffice"):
         return
     _prewarmed = True
+    # 缓存键含 LO 版本；在这里（后台线程）先探一次，首次转换不再付这次子进程开销。
+    libreoffice_version()
     # 非阻塞：用户转换在跑就不预热（预热是纯优化，绝不让请求排队等它）
     if not _lo_lock.acquire(blocking=False):
         logging.info("已有 LibreOffice 转换在跑，跳过预热")
@@ -295,26 +441,81 @@ def concat_rasters(parts: list[bytes]) -> bytes:
     return bytes(out)
 
 
-def _render_page(pdf: str, page: int, paper: str, fit: bool,
-                 transform_ps: str) -> bytes:
-    """把单页渲染成内存 CUPS 栅格（%-stdout 捕获），返回带魔数的单页片段。"""
+def raster_page_bytes(paper: str, dpi: int = RASTER_DPI) -> int:
+    """一页 CUPS 光栅的大致字节数（8bpc 灰度：bytesPerLine = 像素宽）。"""
+    w, h = page_box(paper)
+    px = lambda pt: int(math.ceil(pt * dpi / 72.0))  # noqa: E731 - 局部小函数
+    return CUPS_HDR_LEN + px(w) * px(h)
+
+
+def check_print_budget(pages: int, paper: str) -> None:
+    """打印前的页数/体积/磁盘闸门；超限抛中文 JobError（400）。
+
+    为什么需要：打印链路把整份文档写成光栅再转 KPSL，A4@600dpi 约 32.6 MB/页
+    （A3 约 66 MB/页）。没有上限时，一次 200 页的请求就能产出 6.5 GB 光栅，
+    把 /data 写满；磁盘写满后 SQLite 写失败只会进日志，历史会静默丢失。
+    """
+    if pages <= 0:
+        return
+    pages = int(pages)
+    if pages > MAX_PRINT_PAGES:
+        raise JobError(
+            "本次要打印 %d 页，超过单次上限 %d 页，请拆分后分次打印"
+            % (pages, MAX_PRINT_PAGES))
+    need = pages * raster_page_bytes(paper)
+    if need > MAX_RASTER_BYTES:
+        raise JobError(
+            "本次要打印 %d 页（约 %.1f GB 中间数据），超过单次上限 %.1f GB，请拆分后分次打印"
+            % (pages, need / 1073741824.0, MAX_RASTER_BYTES / 1073741824.0))
+    # 光栅与 KPSL 会同时存在（尺寸同一量级），再留 256 MB 余量。
+    try:
+        free = shutil.disk_usage(DATA_DIR).free
+    except OSError:
+        return
+    if free < need * 2 + 256 * 1024 * 1024:
+        raise JobError("服务器磁盘空间不足，本次打印需要约 %.1f GB 中转空间"
+                       % (need * 2 / 1073741824.0))
+
+
+def _raster_cmd(pdf: str, out: str, paper: str, fit: bool, ps: str,
+                first: int | None = None,
+                last: int | None = None) -> list[str]:
+    """组装一条 CUPS 光栅渲染命令（**打印链路唯一的几何口径**）。
+
+    ``ps`` 由调用方用 ``page_transform`` 算好：纸张盒恒定（不因旋转交换宽高），
+    rotate/scale 走 BeginPage 变换绕中心施加——与预览的 ``preview._preview_gs_cmd``
+    同源。旧的全局分支（交换设备盒 + 不带 translate 的裸 ``rotate``）与预览几何
+    不一致，旋转/缩放时会让预览与出纸错位，已改为复用本函数。
+    """
     w, h = page_box(paper)
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=cups",
            "-r%d" % RASTER_DPI,
            "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
            "-dFIXEDMEDIA",
+           # 必须输出 8bpc 灰度（PPD 里 ColorModel Gray 的定义就是 cupsBitsPerColor 8）。
+           # 若输出 1bpp，rastertokpsl 会走另一条条带编码路径，打印机把该条带
+           # 按「1 字节 = 1 点」渲染，横向只有正确宽度的 1/8（实测 25mm vs 201mm）。
            "-dcupsBitsPerColor=8", "-dcupsColorSpace=3",
-           "-dFirstPage=%d" % page, "-dLastPage=%d" % page,
-           "-sOutputFile=%stdout"]
+           "-sOutputFile=" + out]
+    if first is not None and last is not None:
+        cmd += ["-dFirstPage=%d" % first, "-dLastPage=%d" % last]
     if fit:
         cmd += ["-dPDFFitPage"]
-    if transform_ps:
-        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % transform_ps, "-f"]
+    if ps:
+        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % ps, "-f"]
     if not fit:
+        # 非缩放：把整页按不可打印边距整体下移左移，居中裁掉边距外的部分
         mx, my = PAGE_MARGIN
         cmd += ["-c", "<</PageOffset [%d %d]>> setpagedevice" % (-mx, -my), "-f"]
     cmd += [pdf]
-    return _run(cmd)
+    return cmd
+
+
+def _render_page(pdf: str, page: int, paper: str, fit: bool,
+                 transform_ps: str) -> bytes:
+    """把单页渲染成内存 CUPS 栅格（%-stdout 捕获），返回带魔数的单页片段。"""
+    return _run(_raster_cmd(pdf, "%stdout", paper, fit, transform_ps,
+                            first=page, last=page))
 
 
 def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
@@ -328,72 +529,61 @@ def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
     if isinstance(per, dict) and per:
         paper = opts["paper"]
         first, last = opts.get("pages") or (1, pdf_page_count(pdf))
-        parts: list[bytes] = []
-        for page in range(first, last + 1):
-            eff = effective_page(opts, page)
-            _, _, ps = page_transform(paper, eff["rotate"], eff["scale"])
-            parts.append(_render_page(pdf, page, paper, eff["fit_to_page"], ps))
+        # 逐页参数不同 → 只能一页一次 gs。**边渲边写文件**（首片写入魔数，
+        # 后续片去掉 4 字节魔数追加）：旧实现先把所有页收进 parts 列表再
+        # concat_rasters 复制一遍，峰值内存是成品的 2~3 倍（200 页 A4 ≈ 6.5 GB）。
         with open(raster, "wb") as f:
-            f.write(concat_rasters(parts))
+            for page in range(first, last + 1):
+                eff = effective_page(opts, page)
+                _, _, ps = page_transform(paper, eff["rotate"], eff["scale"])
+                piece = _render_page(pdf, page, paper, eff["fit_to_page"], ps)
+                f.write(piece if page == first else piece[4:])
         return
 
-    w, h = page_box(opts["paper"])
-    rotate = opts.get("rotate", 0)
-    if rotate in (90, 270):
-        w, h = h, w
-    cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=cups",
-           "-r%d" % RASTER_DPI,
-           "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
-           "-dFIXEDMEDIA",
-           # 必须输出 8bpc 灰度（PPD 里 ColorModel Gray 的定义就是 cupsBitsPerColor 8）。
-           # 若输出 1bpp，rastertokpsl 会走另一条条带编码路径，打印机把该条带
-           # 按「1 字节 = 1 点」渲染，横向只有正确宽度的 1/8（实测 25mm vs 201mm）。
-           "-dcupsBitsPerColor=8", "-dcupsColorSpace=3"]
-    if opts.get("pages"):
-        first, last = opts["pages"]
-        cmd += ["-dFirstPage=%d" % first, "-dLastPage=%d" % last]
-    if opts.get("fit"):
-        cmd += ["-dPDFFitPage"]
-    cmd += ["-sOutputFile=" + raster]
-    if rotate:
-        ps_rotate = "%d rotate" % (-rotate)
-        cmd += ["-c", "<< /BeginPage { %s } >> setpagedevice" % ps_rotate, "-f"]
-    if not opts.get("fit"):
-        # 非缩放：把整页按不可打印边距整体下移左移，居中裁掉边距外的部分
-        mx, my = PAGE_MARGIN
-        cmd += ["-c", "<</PageOffset [%d %d]>> setpagedevice" % (-mx, -my), "-f", pdf]
-    else:
-        cmd += [pdf]
-    _run(cmd)
+    # 无逐页差异：合并成一次 gs 调用（N 页一批，比逐页起进程快），
+    # 几何与预览、per_page 分支共用 page_transform（全局 rotate/scale 不再换设备盒）。
+    paper = opts["paper"]
+    _, _, ps = page_transform(paper, opts.get("rotate", 0), opts.get("scale", 100))
+    first, last = (opts.get("pages") or (None, None))
+    _run(_raster_cmd(pdf, raster, paper, bool(opts.get("fit")), ps,
+                     first=first, last=last))
 
 
 def patch_raster_header(raster: str, duplex: bool, tumble: bool) -> int:
-    """把单/双面写进 CUPS raster 每页的页头（Duplex/Tumble 字段）。
+    """把单/双面写进 CUPS raster 每页的页头（Duplex/Tumble 字段），返回改了几页。
+
+    用 mmap **就地改**：旧实现 `bytearray(f.read())` 把整份光栅读进内存再全量写回
+    （200 页 A4 ≈ 6.5 GB），是打印链路的主内存杀手。页头修正只踩每页固定的
+    4 个字节，没有理由动整文件。
 
     `pos` 指向 cups_page_header2_t 结构体起点（文件第 4 字节，前 4 字节是 v3 魔数），
     所以下表都是**结构体偏移**（文件绝对偏移 = 这些值 + 4）：
     Duplex=272, Tumble=368, cupsWidth=372, cupsHeight=376, cupsBytesPerLine=392。
     """
-    with open(raster, "r+b") as f:
-        data = bytearray(f.read())
+    size = os.path.getsize(raster)
+    if size <= 4:
+        return 0
+    pages = 0
+    with open(raster, "r+b") as f, mmap.mmap(f.fileno(), 0) as mm:
         pos = 4
-        pages = 0
-        while pos + CUPS_HDR_LEN <= len(data):
-            width = struct.unpack("<I", bytes(data[pos + 372:pos + 376]))[0]
-            height = struct.unpack("<I", bytes(data[pos + 376:pos + 380]))[0]
-            bpl = struct.unpack("<I", bytes(data[pos + 392:pos + 396]))[0]
+        while pos + CUPS_HDR_LEN <= size:
+            width = struct.unpack_from("<I", mm, pos + 372)[0]
+            height = struct.unpack_from("<I", mm, pos + 376)[0]
+            bpl = struct.unpack_from("<I", mm, pos + 392)[0]
             # 合理性校验：不匹配就 break，避免把无关字节当页头改写。
             # 上限取自实际链路：A3@600dpi 8bpc 灰度 ≈ cupsWidth 9638、bytesPerLine 9638，
             # 原先 200000/400000 给了 20~40 倍余量，形同虚设；收紧到 4 倍仍留足冗余，
             # 又能让真正错位的数据（如把位图当页头）尽早停下。
             if bpl <= 0 or height <= 0 or width > 40000 or bpl > 40000:
                 break
-            data[pos + 272:pos + 276] = struct.pack("<I", 1 if duplex else 0)
-            data[pos + 368:pos + 372] = struct.pack("<I", 1 if (duplex and tumble) else 0)
+            nxt = pos + CUPS_HDR_LEN + bpl * height
+            if nxt > size:
+                break
+            struct.pack_into("<I", mm, pos + 272, 1 if duplex else 0)
+            struct.pack_into("<I", mm, pos + 368, 1 if (duplex and tumble) else 0)
             pages += 1
-            pos += CUPS_HDR_LEN + bpl * height
-        f.seek(0)
-        f.write(data)
+            pos = nxt
+        mm.flush()
     return pages
 
 
@@ -403,9 +593,12 @@ def _safe_title(title: str | None) -> str:
     return title[:20]
 
 
-def patch_duplex(data: bytes, flag: int) -> bytes:
-    """KPSL 的 C 块第 3 字节为单双面标志。"""
-    out = bytearray(data)
+def _patch_duplex_buf(out: bytearray | mmap.mmap, flag: int) -> bool:
+    """在可变字节缓冲上改 KPSL 的 C 块第 3 字节（单双面标志）；返回是否命中。
+
+    抽成缓冲级函数是为了让它同时能用在 bytes（测试）与 mmap（生产）上：
+    生产链路不能把整份 KPSL（与光栅同量级）复制一遍。
+    """
     i = 4
     while i + 12 <= len(out):
         tag = bytes(out[i + 3:i + 4])
@@ -413,8 +606,29 @@ def patch_duplex(data: bytes, flag: int) -> bytes:
         body = i + 12
         if tag == b"C" and ln == 1:
             out[body + 2] = flag
-            break
+            return True
         i = body + ln * 4
+    return False
+
+
+def _patch_s_buf(out: bytearray | mmap.mmap, val: int = 0x10000) -> bool:
+    """在可变字节缓冲上把 KPSL 的 S 块第 3 个双字改成 ``val``；返回是否命中。"""
+    i = 4
+    while i + 12 <= len(out):
+        tag = bytes(out[i + 3:i + 4])
+        ln = struct.unpack("<I", bytes(out[i + 4:i + 8]))[0]
+        body = i + 12
+        if tag == b"S" and ln >= 3:
+            out[body + 8:body + 12] = struct.pack("<I", val)
+            return True
+        i = body + ln * 4
+    return False
+
+
+def patch_duplex(data: bytes, flag: int) -> bytes:
+    """KPSL 的 C 块第 3 字节为单双面标志（bytes 版，供测试与一次性场景）。"""
+    out = bytearray(data)
+    _patch_duplex_buf(out, flag)
     return bytes(out)
 
 
@@ -424,16 +638,44 @@ def patch_s_field(data: bytes, val: int = 0x10000) -> bytes:
     官方滤镜在默认 PPD 下写出 0，改与 Windows 一致后 A/B 对照已无差异。
     """
     out = bytearray(data)
-    i = 4
-    while i + 12 <= len(out):
-        tag = bytes(out[i + 3:i + 4])
-        ln = struct.unpack("<I", bytes(out[i + 4:i + 8]))[0]
-        body = i + 12
-        if tag == b"S" and ln >= 3:
-            out[body + 8:body + 12] = struct.pack("<I", val)
-            break
-        i = body + ln * 4
+    _patch_s_buf(out, val)
     return bytes(out)
+
+
+def raster_to_kpsl(
+    raster: str, kpsl: str, opts: dict[str, Any], job_id: str
+) -> int:
+    """光栅经 rastertokpsl 滤镜打包成 KPSL 流并做 S/C 块修正，返回字节数。
+
+    滤镜直接写到文件，再用 mmap 就地修正两个字段：KPSL 与光栅同量级，
+    旧实现把 stdout 收进 PIPE、再经 ``patch_s_field``/``patch_duplex`` 各复制一份，
+    峰值内存是成品的 3 倍。
+    """
+    # 只传 PageSize。传 Resolution= 会让滤镜把 G 块分辨率写成 (1,1)、条带高度
+    # 变成 608/640，整页几何随之错位。
+    options = ["PageSize=%s" % opts["paper"]]
+    if opts.get("duplex") in ("long", "short"):
+        options.append("Duplex=" + ("DuplexTumble" if opts["duplex"] == "short"
+                                    else "DuplexNoTumble"))
+    if not os.path.exists(FILTER):
+        raise RuntimeError("filter missing")
+    cmd = [FILTER, str(job_id), "print", _safe_title(opts.get("title", "document")),
+           str(opts.get("copies", 1)), " ".join(options), raster]
+    with open(kpsl, "wb") as out:
+        p = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, timeout=600)
+    if p.returncode != 0:
+        raise RuntimeError("filter exit %d" % p.returncode)
+    size = os.path.getsize(kpsl)
+    if size < 4:
+        raise RuntimeError("bad magic")
+    with open(kpsl, "r+b") as f, mmap.mmap(f.fileno(), 0) as mm:
+        if mm[:4] != b"LSPK":
+            raise RuntimeError("bad magic")
+        _patch_s_buf(mm)
+        if opts.get("duplex") in ("long", "short"):
+            _patch_duplex_buf(mm, 1)
+        mm.flush()
+    return size
 
 
 def raster_to_kpsl(

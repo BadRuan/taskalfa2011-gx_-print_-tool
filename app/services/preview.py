@@ -90,8 +90,9 @@ def _preview_gs_cmd(pdf: str, out_pattern: str, first: int, last: int,
 
     几何遵循预览口径（裁定13）：纸张盒恒定，rotate/scale 走 BeginPage 变换，
     90/270 按 min/max 缩小居中；与打印链路 per_page 非空时的 _render_page 同源。
-    已知分歧：打印链路全局 rotate/scale 的老分支（交换设备盒）与本变换不同几何，
-    单独工作项跟踪，见 CHANGELOG。
+    已知分歧（已于 2026-12-25 修正）：打印链路曾有一条全局 rotate/scale 老分支
+    会交换设备盒且不带 translate，与本变换几何不同；现在打印的两个分支都复用
+    conversion._raster_cmd + page_transform，与这里完全一致。
     out_pattern 含 %d 时 gs 按**输出序**从 1 编号（-dFirstPage=5 时第一张是
     %d=1，实测与逐页渲染字节一致），调用方负责改名。
     """
@@ -285,9 +286,14 @@ def build_preview(upload_parts: list[tuple[str, bytes]],
     total = sum(len(payload) for _, payload in upload_parts)
     pdf = conversion.job_pdf({"files": names}, workdir)
     target = os.path.join(workdir, "job.pdf")
+    # 先拷贝再删原文件：用户上传的文件恰好就叫 job.pdf 时（PDF 直接透传，
+    # pdf 与 target 是同一个路径），旧顺序会把唯一副本删掉 → pdfinfo 失败 →
+    # 用户看到「文件已损坏或不是有效的 PDF」。
     if os.path.abspath(pdf) != os.path.abspath(target):
         shutil.copyfile(pdf, target)
     for name in names:                       # 原文件留着没用，省空间
+        if os.path.abspath(os.path.join(workdir, name)) == os.path.abspath(target):
+            continue
         try:
             os.unlink(os.path.join(workdir, name))
         except Exception:
@@ -557,8 +563,12 @@ def purge_previews() -> None:
         try:
             if os.path.isdir(fp) and now - os.path.getmtime(fp) > PREVIEW_KEEP_HOURS * 3600:
                 shutil.rmtree(fp, ignore_errors=True)
-                # 顺手回收该 token 的渲染锁，避免长期运行后锁表只增不减
+                # 顺手回收该 token 的渲染锁，避免长期运行后锁表只增不减。
+                # **只回收没人在用的锁**：正在 apply_settings 里跑 gs 的请求持有它，
+                # 弹掉会让下一个请求拿到一把新锁，两条线程就能同时读改写 meta.json。
                 with _LOCKS_GUARD:
-                    _LOCKS.pop(name, None)
+                    lock = _LOCKS.get(name)
+                    if lock is not None and not lock.locked():
+                        _LOCKS.pop(name, None)
         except Exception:
             pass

@@ -7,6 +7,15 @@
 
 ### Added
 
+- **单次打印的资源闸门**（`config.MAX_PRINT_PAGES` 默认 200 页、`MAX_RASTER_BYTES` 默认 2 GiB，均可用环境变量覆盖）：打印链路会先把整份文档写成 CUPS 光栅（A4@600dpi 8bpc ≈ 32.6 MB/页、A3 ≈ 66.5 MB/页）再转 KPSL，此前**没有任何上限**——200 页 A4 就是 6.5 GB，能把 `/data` 写满（写满后 SQLite 写失败只在日志里嚽掉，历史会静默丢失）。现由 `conversion.check_print_budget` 在写入任何中间文件前卡页数、体积与磁盘余量（光栅+KPSL 双份 + 256 MB 余量），超限返回 400 中文提示（「请拆分后分次打印」）。token 路径在提交时先卡一次（不入队、不落 error 记录），worker 里再卡一次（盖住直接传文件上传的路径）。
+- **多帧图片的帧数/累计像素双闸门**（`MAX_IMAGE_FRAMES` 默认 50、`MAX_IMAGE_TOTAL_PIXELS` 默认 2 亿）：旧实现只靠 Pillow 的**单帧**像素上限，而多页 TIFF/GIF 会先把所有帧 `copy()+convert("RGB")` 驻留内存（单帧 600 dpi A3 约 100 MB），300 MB 上传额度内就能把内存吃干。现在边迭代边累加预算，超限抛中文 `JobError`。
+- `jobs.db` 新增 `scale` 列（老库由 `_ensure_columns` 自动 `ALTER TABLE` 补上）：全局缩放是预览的几何权威，必须随作业持久化。
+- 测试：打印主链路（此前**零覆盖**）新增 46 条回归用例，后端共 208 条——页面预算闸门 7、几何等价 5、光栅流式写入 2、滤镜调用+S/C 块就地修正 5、9100 分块发送/重试/失败 5、`_process_job` 状态机 6、并发入队 3、分页排序 4、锁外持久化 1、多帧图片 3、`job.pdf` 上传、预览锁回收、meta scale 透传等。其中一条用**真 ghostscript** 断言「全局路径与逐页路径产出逐字节相同的栅格」。
+
+- **文档转换缓存**（`conversion.conv_cache_key` / `cache_fetch` / `cache_store` / `purge_conv_cache`）：以「文件内容 SHA-256 + 缓存 schema + LibreOffice 版本」为键，把 Office 文档转出的 PDF 落到 `DATA_DIR/conv-cache/<前两位>/<键>.pdf`。同一份文件重复出现（预览 token 过期后重传同一文件、多人打印同一份表、重印）不再进 LibreOffice：实测该文档 1.24s → **0.000s**（拷贝 864KB 成品）。产物超过 32MB 不入缓存；命中即刷新 mtime，`jobs._cleanup` 按 `KEEP_DAYS` 回收长期未命中的条目。键里带 LibreOffice 版本与 schema，镜像重建换了 LO 或改了转换逻辑都不会复用旧产物。
+- `app/services/ooxml.py`：LibreOffice 输入预清洗，摘掉页眉/页脚部件里 Word 私有属性 `mso-fit-shape-to-text`（详意见 Changed）；预处理副本以 `conv*` 命名放在临时目录（LibreOffice 用输入基名生成输出名，调用方等的是 `conv.pdf`），用完即删，任何异常都降级为「原文件直转」。
+- 测试：预处理 7 项（只摘目标属性、其余样式与其它部件逐字节不变、正文同名属性不触发、坏/截断 zip 与二进制 .doc 降级、`to_pdf` 确实把副本交给 LO）+ 缓存 5 项（键只看内容、schema 失效、读写往返、超限不入库、按 mtime 回收、目录缺失不抛），共 12 条新回归用例。
+
 - 上传扩展名白名单：`config.SUPPORTED_EXTENSIONS` 收拢 PDF / PS / Office / 图片四类，非白名单文件在进 ghostscript 或 LibreOffice 之前即返回 400 中文提示（`conversion.check_extension`）；不再把任意扩展名交给复杂解析器。
 - Pillow 解压炸弹护栏：`config.MAX_IMAGE_PIXELS`（2 亿像素）在 `Image.open` 前生效，超大图片返回 400 而非把内存吃完。
 - `/api/jobs` 支持可选分页：`?limit=&offset=`（`limit` 上限 1000），分页时额外返回 `total`/`limit`/`offset`；**不传 `limit` 时行为与旧版完全一致**（全量、无 `total` 键）。
@@ -31,6 +40,22 @@
 
 ### Changed
 
+- **打印链路全流式化，内存不再随页数增长**：① `pdf_to_raster` 逐页分支改成边渲边写文件（旧实现先收进 `parts` 列表再 `concat_rasters` 复制一遍，峰值是成品的 2~3 倍）；② `patch_raster_header` 改用 `mmap` 就地改每页 4 个字节（旧实现 `bytearray(f.read())` 整份读入再全量回写）；③ `raster_to_kpsl` 让滤镜直接写目标文件，再用 `mmap` 就地修正 S/C 块（旧实现收 PIPE + 两次整份复制）；④ 新增 `sending.send_file` 按 1 MB 分块发送（旧实现 `f.read()` 再发）。结果：峰值内存从「成品 3 倍」降到「一页 + 1 MB」，200 页作业不再依赖机器内存。
+- **打印几何与预览统一**：`pdf_to_raster` 新增唯一命令构造函数 `_raster_cmd`，全局路径不再交换设备盒、不再发裸 `rotate`，改为与预览/逐页路径共用 `page_transform`（纸张盒恒定 + 绕中心变换）。实测（真 gs）同一参数下两条路径产出的光栅**逐字节相同**。
+- **全局缩放不再丢**：`submit_print` 从预览 meta 读 `scale` 并落库，`_process_job` 透传给渲染层。此前「预览缩到 80%」打印时按 100% 出纸。
+- `_update` / `_push_job` 的 **SQLite 提交移到锁外**（锁内只做内存更新 + 快照）：每个作业 4~5 次状态变更都要建连接 + fsync，此前持着全局 RLock 做磁盘 I/O，4 秒一次的 `/api/state` 轮询会在它后面排队。
+- `list_jobs` 排序移出锁，且小 `limit` 走 `heapq.nlargest`（O(n log k)）：`/api/state` 每 4 秒轮询只要 30 条，不再把几千条全排一遍。
+- `/api/test` 不再每次都重跑 gs 生成测试页（内容写死，加锁生成一次后复用），且每个作业拷一份到自己的目录（不再共用 `JOBS_DIR/testpage/test.pdf`）。
+- 作业失败后用 `_cleanup_partials` 回收 `page.raster`/`job.kpsl`/`conv.pdf`/`merged.pdf`/`src*`：失败率最高的大文件不该占着盘到 `KEEP_DAYS`。
+- **docx 文档转换提速 30 倍以上（58.2s → 1.24s），预览端到端 60.1s → 1.95s**。根因是 Word 用 VML 文本框做页脚页码时带 `mso-fit-shape-to-text:t`（「调整形状以适应文字」），LibreOffice 把它映射成 TextFrame 自动增高，而文本框在页眉/页脚里时形状高度参与页面可用高度，于是形成「排版 → 页脚变高 → 重排 → 页数变化 → NUMPAGES 失效 → 再重排」的布局死循环。现在转换前由 `ooxml.prepare` 把这一个属性摘掉，版式、字号、位置都不变（页脚文本按文本框原尺寸渲染）。实测（10 页/66KB 交接表，实际 26 页）：
+
+  | 路径 | 转换耗时 | 预览端到端 |
+  |---|---|---|
+  | 修复前 | 58.2s | 60.1s |
+  | 修复后首次 | 1.24s | 1.95s |
+  | 修复后命中缓存 | 0.00s | 0.35s |
+
+  只摘页眉/页脚里的该属性：正文（`word/document.xml`）里的「适应文字」是会真改版式的属性（摘掉会让文字溢出/裁切），一律不动。老式二进制 .doc/.xls/.ppt 不是 zip，原样交给 LibreOffice。
 - **预览渲染改为批量**：旧实现每页起一个 gs 进程并用 `-dFirstPage=N -dLastPage=N` 单页渲染，每个进程重新解析整份 PDF（12 页文档解析 12 遍）；现由 `preview.group_runs` 把 effective 参数相同的连续页合并为一次 gs 调用（`%d` 输出再改名为绝对页号），12 页合成文档 1.50s → 0.57s 且输出字节一致，端到端 `POST /api/preview` 12 页 PDF 0.89s；有 per_page 逐页差异时按差异边界分段、段内仍批量，WYSIWYG 语义不变。
 - `POST /api/preview` 的预览生成与记录建档并行：`build_preview` 与 `submit_preview_job` 目录/数据互不相干，改 `asyncio.gather(return_exceptions=True)` 并发跑线程池，大文件省一次串行落盘；渲染失败时等建档落地后回滚（见 Fixed）。
 - LibreOffice 转换全局串行（`conversion._lo_lock`）：同一 UserInstallation 不允许多个 soffice 进程，预热线程/并发上传/用户转换不再互踩；预热用非阻塞获取，用户请求绝不排队等预热。
@@ -46,6 +71,11 @@
 
 ### Fixed
 
+- **重复打印（双击「开始打印」出两张纸）**：`job_id` 的「校验 status → 置 pending → 入队」原本跳锁（校验在 `submit_print`、入队在 `_push_job`），两个并发请求都能通过 `RecordConflict` 守卫 → 同一 id 两次入队、同一份文件打两遍，而历史只剩一条记录。现三步收进同一个临界区，并额外判重队列。
+- **上传文件恰好叫 `job.pdf` 时预览必败**：`build_preview` 先拷贝后无条件删原文件，而当上传的就是 `job.pdf`（PDF 直接透传）时，`pdf` 与 `target` 是同一路径 → 唯一副本被删 → pdfinfo 失败 → 用户看到「文件已损坏或不是有效的 PDF」。现跳过同路径删除。
+- **`purge_previews` 弹掉正在使用的 token 锁**：目录超 24h 被回收时，若某请求正在 `apply_settings` 里跑 gs（持锁中），弹掉后新请求会拿到一把**新锁**，两条线程就能同时读改写 `meta.json`。现只回收未持有的锁。
+- **修复长文档被静默截断**（比慢更严重）：布局死循环里 LibreOffice 会放弃并只导出已排好的前几页——同一份文档修复前输出 **10 页**（`/api/preview` 也报 `pages: 10`），修复后输出 **26 页**，正文文本量 14KB vs 37KB。也就是说此前打印这份交接表会**丢掉 16 页**（含「本表一式肆份…」结尾页），用户拿到的纸是残缺的。
+- **修复页脚页码不渲染**：同一路径下 LibreOffice 最终没能画出页脚文本框，出纸没有「第 X 页 共 Y 页」；摘掉该属性后页脚正常，页码（`PAGE` 字段）与总页数（`NUMPAGES`）都正确。
 - 就地重渲染的 `meta.json` 改为**原子写**（临时文件 + `os.replace`）：进程中断时不会留下半份 JSON，否则该预览会直接变成「已过期」。
 - 批量渲染的临时文件（`b<起始页>_<序号>.png`）改为 `finally` 清理：gs 失败或改名缺文件时不再残留，避免下次同名起始页渲染把陈旧图当成新产物。
 - 预览目录清理时顺带回收该 token 的渲染锁，长期运行不再让锁表只增不减。
@@ -68,6 +98,8 @@
 ### Security
 
 - 上传体积检查双层化：请求头 `Content-Length` 快速拒绝 + 读流时累计字节数。
+- 单次打印的页数/体积/磁盘闸门（见 Added）：没有上限时，一个请求就能把宿主机磁盘写满或把内存吃掉。
+- 多帧图片的帧数与累计像素闸门（见 Added）：Pillow 的单帧像素上限拦不住「多帧 × 单帧上限」。
 
 ### CI
 

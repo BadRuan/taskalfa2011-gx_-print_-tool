@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     dpi         INTEGER DEFAULT 600,
     fit         INTEGER DEFAULT 0,
     rotate      INTEGER DEFAULT 0,
+    scale       INTEGER DEFAULT 100,
     pages       TEXT,
     status      TEXT    DEFAULT 'pending',
     message     TEXT,
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 # job dict ↔ DB row 字段映射（顺序与 _SCHEMA 一致）
 _FIELDS = (
     "id", "name", "size", "copies", "duplex", "paper", "dpi",
-    "fit", "rotate", "pages", "status", "message", "client_ip",
+    "fit", "rotate", "scale", "pages", "status", "message", "client_ip",
     "created_ts", "finished_ts", "kpsl_size", "file", "files", "per_page",
 )
 
@@ -115,6 +116,7 @@ def _dict_to_values(job: dict[str, Any]) -> tuple:
         job.get("dpi", 600),
         int(bool(job.get("fit"))),
         job.get("rotate", 0),
+        int(job.get("scale") or 100),
         json.dumps(pages) if pages is not None else None,
         job.get("status", "pending"),
         job.get("message"),

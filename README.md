@@ -66,7 +66,7 @@ tests/                        # 单元与接口测试（stdlib unittest，零依
 ```
 ~/Documents/taskalfa-print/                    # 本仓库（后端）：设计文件（代码/文档/实验），入 git
 ~/Documents/taskalfa-print/print_vue/          # 前端仓库（Vue 3 + TS + TailwindCSS + daisyUI），独立管理
-~/Documents/Docker/tasklafa_print/data/        # 容器 /data 卷：jobs/、preview/、jobs.db、testkit/
+~/Documents/Docker/tasklafa_print/data/        # 容器 /data 卷：jobs/、preview/、conv-cache/、jobs.db、testkit/
                                                #   不入 git，docker-compose.yml 以 -v .../data:/data:Z 挂载
 ```
 
@@ -175,6 +175,10 @@ podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据�
 | `TZ` | `Asia/Shanghai` | 时区（任务列表的打印时间按它显示） |
 | `DATA_DIR` | `/data` | 容器内数据目录，必须与挂载点一致，**不要改** |
 | `KEEP_DAYS` | `30` | 原始上传文件保留天数；超期只回收作业目录中的文件，历史记录长期保存在数据库 |
+| `MAX_PRINT_PAGES` | `200` | **单次**打印页数上限；超限 400 并提示拆分。光栅 A4@600dpi 约 32.6 MB/页、A3 约 66.5 MB/页，按宿主机磁盘调 |
+| `MAX_RASTER_BYTES` | `2147483648`（2 GiB） | 单次打印的中间数据（光栅）体积上限；同时校验磁盘余量（光栅+KPSL 双份 + 256 MB） |
+| `MAX_IMAGE_FRAMES` | `50` | 多帧图片（多页 TIFF/GIF）帧数上限 |
+| `MAX_IMAGE_TOTAL_PIXELS` | `200000000` | 多帧图片**累计**像素上限（不是单帧），防多帧把内存吃干 |
 | `DATA_HOST_DIR` | `/home/ruanfumin/Documents/Docker/tasklafa_print/data` | **宿主**数据目录（compose 变量），换机器/换用户时用它覆盖挂载源 |
 | `WORKSPACE_DIR` | `/home/ruanfumin/Documents/dev_project/print_server` | **工作区根**（两个仓库的共同上级），决定 compose 的 `build.context`；换机器时覆盖实现可移植 |
 
@@ -294,6 +298,10 @@ python3 experiments/offline_e2e.py    # 需要 podman
 
 ## 已知限制
 
+- **单次打印有资源上限**：默认 200 页 / 2 GiB 中间数据（`MAX_PRINT_PAGES`、`MAX_RASTER_BYTES`），并校验磁盘余量。超限直接 400 提示拆分成多次打印——光栅 A4@600dpi 约 32.6 MB/页，没有上限时一次 200 页请求就能产出 6.5 GB。
+
+- **转换缓存**：`/data/conv-cache/` 按「文件内容哈希 + LibreOffice 版本」缓存 Office 文档转出的 PDF（同一份文件重复预览/打印直接复用），`KEEP_DAYS` 内未命中即回收；想强制重新转换（例如怀疑产物过时）删掉该目录即可——缓存键已包含 LibreOffice 版本，换镜像不会误用旧产物。
+- **docx 页脚文本框预清洗**：转换前会摘掉页眉/页脚里的 Word 私有属性 `mso-fit-shape-to-text`（见 `app/services/ooxml.py`）。该属性会让 LibreOffice 陷入布局死循环（58s 且只导出前 10 页/26 页）；摘掉后页脚按文本框原尺寸渲染，版式不变。正文里的同名属性不碰。
 - 只针对 TASKalfa 2011（驱动包是 TASKalfa 1800/2200 系列的 GDI 滤镜，同源）。
 - 预览最多渲染 12 页，预览产物保留 24 小时后自动清理；「未打印」草稿的免重传 token 超过 24 小时后失效，此时需重新上传同一文件（文件签名一致仍复用同一条记录）。
 - 打印机忙时会拒绝连接，服务端重试 3 次、间隔 5 秒；仍失败则作业报错。

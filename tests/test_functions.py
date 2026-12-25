@@ -7,16 +7,20 @@ import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import struct
+import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+import zipfile
 
 from app import config
 from app.errors import JobError
-from app.services import conversion, db, jobs, preview, printer
+from app.services import conversion, db, jobs, ooxml, preview, printer, sending
 from app.services.preview import PREVIEW_DIR, build_preview, group_runs, render_preview_page
 
 try:
@@ -26,6 +30,19 @@ except ImportError:   # 环境豁免：宿主装不上 starlette 时 deps 测试
 
 if Request is not None:
     from app.deps import client_ip, read_upload
+
+
+@contextlib.contextmanager
+def _patched(target, **attrs):
+    """临时替换对象属性（测试桩用）：退出时精确还原。"""
+    old = {name: getattr(target, name) for name in attrs}
+    for name, value in attrs.items():
+        setattr(target, name, value)
+    try:
+        yield
+    finally:
+        for name, value in old.items():
+            setattr(target, name, value)
 
 
 def _delete_db_jobs(*ids: str) -> None:
@@ -1510,5 +1527,956 @@ class FontsConfTests(unittest.TestCase):
         self.assertIn("google-noto-serif-cjk-fonts", dockerfile)
 
 
+class OoxmlPrepareTests(unittest.TestCase):
+    """页眉/页脚 mso-fit-shape-to-text 预处理（LibreOffice 布局死循环的规避）。
+
+    背景：Word 用 VML 文本框做页脚页码时会带这条私有属性，LibreOffice 把文本框
+    自动增高算进页脚高度，形成「排版→页脚变高→重排→页数变」的循环。实测一份
+    26 页交接表：原文件 58.2s 且**只输出 10 页**（内容被丢），摘掉后可 1.2s 输完
+    26 页。这里护住「只摘该属性、只动页眉页脚、其它字节不动」三条不变量。
+    """
+
+    FOOTER = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              b'<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+              b' xmlns:v="urn:schemas-microsoft-com:vml">'
+              b'<w:p><w:r><w:pict><v:shape id="s1"'
+              b' style="position:absolute;height:144pt;width:144pt;'
+              b'mso-position-horizontal:center;mso-fit-shape-to-text:t;z-index:1;">'
+              b'<v:textbox><w:txbxContent><w:p><w:r><w:t>PAGE</w:t></w:r></w:p>'
+              b'</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p></w:ftr>')
+
+    HEADER = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+              b'<w:p><w:r><w:t>HEAD</w:t></w:r></w:p></w:hdr>')
+
+    DOCUMENT = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                b'<w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="\xe5\xae\x8b\xe4\xbd\x93"/></w:rPr>'
+                b'<w:t>BODY</w:t></w:r></w:p></w:body></w:document>')
+
+    # 不含目标属性的页脚：用于断言「正文里的同名属性不触发预处理」
+    PLAIN_FOOTER = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    b'<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    b'<w:p><w:r><w:t>PLAIN</w:t></w:r></w:p></w:ftr>')
+
+    def _docx(self, path, footer=FOOTER, document=DOCUMENT):
+        """造一个最小 docx（只有 document/header/footer 三个部件）。"""
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
+            z.writestr("word/document.xml", document)
+            z.writestr("word/header1.xml", self.HEADER)
+            z.writestr("word/footer1.xml", footer)
+        return path
+
+    def test_strip_fit_shape_removes_only_target_attr(self):
+        css = "position:absolute;mso-fit-shape-to-text:t;height:144pt;width:144pt;"
+        new, hit = ooxml.strip_fit_shape(css)
+        self.assertTrue(hit)
+        self.assertNotIn("mso-fit-shape-to-text", new)
+        # 其余属性与顺序必须原样保留（不能重排/加空白）
+        self.assertEqual(new, "position:absolute;height:144pt;width:144pt;")
+
+    def test_strip_fit_shape_without_semicolon_and_noop(self):
+        # 属性落在样式末尾、没有结尾分号时也要摘干净
+        new, hit = ooxml.strip_fit_shape("height:144pt;mso-fit-shape-to-text:t")
+        self.assertTrue(hit)
+        self.assertEqual(new, "height:144pt;")
+        same, hit2 = ooxml.strip_fit_shape("height:144pt;width:144pt;")
+        self.assertFalse(hit2)
+        self.assertEqual(same, "height:144pt;width:144pt;")
+
+    def test_prepare_returns_original_when_no_attr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = self._docx(os.path.join(tmp, "plain.docx"), footer=self.PLAIN_FOOTER)
+            use, tmpdir = ooxml.prepare(plain)
+            self.assertEqual(use, plain, "无需预处理时必须原样返回，不复制文件")
+            self.assertIsNone(tmpdir)
+
+    def test_prepare_strips_footer_and_keeps_other_parts_bytewise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._docx(os.path.join(tmp, "in.docx"))
+            use, tmpdir = ooxml.prepare(src)
+            self.assertIsNotNone(tmpdir, "含该属性时必须产出预处理副本")
+            try:
+                self.assertEqual(os.path.basename(use), "conv.docx",
+                                 "基名必须是 conv*：LibreOffice 用它生成 conv.pdf")
+                with zipfile.ZipFile(use) as zout, zipfile.ZipFile(src) as zin:
+                    self.assertNotIn("mso-fit-shape-to-text",
+                                     zout.read("word/footer1.xml").decode())
+                    self.assertIn("mso-position-horizontal:center",
+                                  zout.read("word/footer1.xml").decode(),
+                                  "只摘目标属性，其余样式不能一起丢")
+                    for name in ("word/document.xml", "word/header1.xml",
+                                 "[Content_Types].xml"):
+                        self.assertEqual(zout.read(name), zin.read(name),
+                                         "%s 必须逐字节不变" % name)
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_prepare_never_touches_document_body(self):
+        """正文里的同名属性会真改版式（文字溢出/裁切），绝不能动。"""
+        body = self.DOCUMENT.replace(
+            b'<w:rPr>', b'<w:rPr><w:sz w:val="21"/>', 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._docx(os.path.join(tmp, "body.docx"), document=body)
+            # 正文里塞一条同属性，页脚里没有 → 不得产出副本
+            body2 = body.replace(b"BODY", b'BODY<a style="mso-fit-shape-to-text:t;"/>')
+            src2 = self._docx(os.path.join(tmp, "body2.docx"), document=body2,
+                              footer=self.PLAIN_FOOTER)
+            use, tmpdir = ooxml.prepare(src2)
+            self.assertEqual(use, src2, "正文中的该属性不触发预处理")
+            self.assertIsNone(tmpdir)
+
+    def test_prepare_survives_broken_or_foreign_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 扩展名是 .docx 但内容不是 zip：按原文件走，不能抛
+            broken = os.path.join(tmp, "broken.docx")
+            with open(broken, "wb") as f:
+                f.write(b"not a zip at all")
+            self.assertEqual(ooxml.prepare(broken), (broken, None))
+            # 二进制 .doc 不在预处理范围
+            legacy = os.path.join(tmp, "old.doc")
+            with open(legacy, "wb") as f:
+                f.write(b"\xd0\xcf\x11\xe0binary")
+            self.assertEqual(ooxml.prepare(legacy), (legacy, None))
+
+    def test_prepare_truncated_zip_degrades(self):
+        """半个 zip（上传中断/损坏）也要降级成原文件直转，而不是 500。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self._docx(os.path.join(tmp, "full.docx"))
+            cut = os.path.join(tmp, "cut.docx")
+            with open(src, "rb") as f:
+                data = f.read()
+            with open(cut, "wb") as f:
+                f.write(data[:len(data) // 3])
+            use, tmpdir = ooxml.prepare(cut)
+            self.assertIsNone(tmpdir)
+            self.assertEqual(use, cut)
+
+    def test_to_pdf_uses_preprocessed_copy(self):
+        """to_pdf 必须把预处理副本交给 LibreOffice（回归：别绕开 ooxml.prepare）。"""
+        seen = []
+        original_run = conversion._run
+        original_fetch = conversion.cache_fetch
+        original_store = conversion.cache_store
+
+        def fake_run(cmd, timeout=600):
+            seen.append(cmd)
+            # 模拟 LibreOffice 产出 conv.pdf
+            outdir = cmd[cmd.index("--outdir") + 1]
+            src = cmd[-1]
+            with open(os.path.join(outdir, "conv.pdf"), "wb") as f:
+                f.write(b"%PDF-1.4 fake " + src.encode())
+            return b""
+
+        conversion._run = fake_run
+        conversion.cache_fetch = lambda key, dest: False   # 走真实转换分支
+        conversion.cache_store = lambda key, pdf: None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                src = self._docx(os.path.join(tmp, "in.docx"))
+                pdf = conversion.to_pdf(src, tmp)
+                self.assertTrue(os.path.isfile(pdf))
+        finally:
+            conversion._run = original_run
+            conversion.cache_fetch = original_fetch
+            conversion.cache_store = original_store
+        self.assertEqual(len(seen), 1)
+        given = seen[0][-1]
+        self.assertNotEqual(given, src, "交给了 LO 原始文件说明预处理没生效")
+        self.assertEqual(os.path.basename(given), "conv.docx")
+
+
+class ConvCacheTests(unittest.TestCase):
+    """转换缓存：同一份文件重复转换不再进 LibreOffice。"""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="convcache-")
+        self._old_dir = conversion.CONV_CACHE_DIR
+        conversion.CONV_CACHE_DIR = os.path.join(self._tmp, "cache")
+
+    def tearDown(self):
+        conversion.CONV_CACHE_DIR = self._old_dir
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _file(self, name, payload):
+        path = os.path.join(self._tmp, name)
+        with open(path, "wb") as f:
+            f.write(payload)
+        return path
+
+    def test_key_depends_on_content_and_schema(self):
+        a = self._file("a.docx", b"same")
+        b = self._file("b.docx", b"same")
+        c = self._file("c.docx", b"other")
+        self.assertEqual(conversion.conv_cache_key(a), conversion.conv_cache_key(b),
+                         "键只看内容，不看文件名")
+        self.assertNotEqual(conversion.conv_cache_key(a), conversion.conv_cache_key(c))
+        before = conversion.conv_cache_key(a)
+        old = conversion.CONV_CACHE_SCHEMA
+        conversion.CONV_CACHE_SCHEMA = old + 1
+        try:
+            self.assertNotEqual(conversion.conv_cache_key(a), before,
+                                "schema 升级必须让旧产物失效")
+        finally:
+            conversion.CONV_CACHE_SCHEMA = old
+
+    def test_fetch_miss_then_hit_roundtrip(self):
+        key = "abc123-%d-test" % conversion.CONV_CACHE_SCHEMA
+        dest = os.path.join(self._tmp, "conv.pdf")
+        self.assertFalse(conversion.cache_fetch(key, dest), "空缓存必须未命中")
+        src = self._file("out.pdf", b"%PDF-1.4 payload")
+        conversion.cache_store(key, src)
+        self.assertTrue(conversion.cache_fetch(key, dest))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"%PDF-1.4 payload")
+
+    def test_oversized_product_is_not_cached(self):
+        old = conversion.CONV_CACHE_MAX_BYTES
+        conversion.CONV_CACHE_MAX_BYTES = 8
+        try:
+            src = self._file("big.pdf", b"%PDF-1.4 way too big")
+            conversion.cache_store("big-1-x", src)
+            self.assertFalse(os.path.exists(conversion._cache_path("big-1-x")),
+                             "超限产物不入缓存（占盘无收益）")
+        finally:
+            conversion.CONV_CACHE_MAX_BYTES = old
+
+    def test_purge_drops_stale_entries_only(self):
+        fresh = self._file("f.pdf", b"%PDF-1.4 fresh")
+        stale = self._file("s.pdf", b"%PDF-1.4 stale")
+        conversion.cache_store("fresh-1-x", fresh)
+        conversion.cache_store("stale-1-x", stale)
+        old_time = time.time() - 40 * 86400
+        os.utime(conversion._cache_path("stale-1-x"), (old_time, old_time))
+        conversion.purge_conv_cache(30)
+        self.assertTrue(os.path.isfile(conversion._cache_path("fresh-1-x")))
+        self.assertFalse(os.path.isfile(conversion._cache_path("stale-1-x")))
+
+    def test_purge_tolerates_missing_dir(self):
+        conversion.CONV_CACHE_DIR = os.path.join(self._tmp, "nope")
+        conversion.purge_conv_cache(30)   # 不得抛错
+
+
+class PrintBudgetTests(unittest.TestCase):
+    """打印链路的页数/体积/磁盘闸门（P0：A4@600dpi 约 32.6 MB/页）。"""
+
+    def test_page_bytes_matches_measured_raster(self):
+        a4 = conversion.raster_page_bytes("A4")
+        a3 = conversion.raster_page_bytes("A3")
+        # 571x822pt @600dpi = 4759x6850 px，8bpc 灰度 → 约 32.6 MB（十进制）/ 31.1 MiB
+        self.assertAlmostEqual(a4 / 1e6, 32.6, delta=0.3)
+        self.assertAlmostEqual(a3 / 1e6, 66.5, delta=0.5)
+        self.assertGreater(a3, a4)
+
+    def test_small_job_passes(self):
+        conversion.check_print_budget(10, "A4")   # 不抛即通过
+
+    def test_non_positive_pages_is_noop(self):
+        conversion.check_print_budget(0, "A4")
+        conversion.check_print_budget(-3, "A4")
+
+    def test_page_limit_raises_chinese_joberror(self):
+        with self.assertRaises(JobError) as ctx:
+            conversion.check_print_budget(config.MAX_PRINT_PAGES + 1, "A4")
+        self.assertIn("超过单次上限", str(ctx.exception))
+
+    def test_byte_budget(self):
+        with _patched(conversion, MAX_RASTER_BYTES=1024):
+            with self.assertRaises(JobError) as ctx:
+                conversion.check_print_budget(2, "A4")
+        self.assertIn("GB", str(ctx.exception))
+
+    def test_disk_space_guard(self):
+        class _Usage:
+            free = 1024   # 1KB 可用
+        with _patched(conversion.shutil, disk_usage=lambda _p: _Usage()):
+            with self.assertRaises(JobError) as ctx:
+                conversion.check_print_budget(5, "A4")
+        self.assertIn("磁盘空间不足", str(ctx.exception))
+
+    def test_disk_usage_failure_does_not_block(self):
+        def boom(_p):
+            raise OSError("no such dir")
+        with _patched(conversion.shutil, disk_usage=boom):
+            conversion.check_print_budget(1, "A4")   # 拿不到磁盘信息时放行
+
+
+class RasterGeometryTests(unittest.TestCase):
+    """打印链路几何必须与预览同源（P1：旋转/缩放不能让预览与出纸错位）。"""
+
+    def _cmd(self, **opts):
+        w, h, ps = conversion.page_transform(
+            opts.get("paper", "A4"), opts.get("rotate", 0), opts.get("scale", 100))
+        return conversion._raster_cmd("/tmp/x.pdf", "/tmp/x.raster",
+                                      opts.get("paper", "A4"),
+                                      bool(opts.get("fit")), ps,
+                                      first=1, last=1)
+
+    @staticmethod
+    def _arg(cmd, flag):
+        """取 -dXXX=VALUE 形式的参数值。"""
+        for item in cmd:
+            if item.startswith(flag + "="):
+                return item.split("=", 1)[1]
+        raise AssertionError("%s 不在命令里：%s" % (flag, " ".join(cmd)))
+
+    def test_rotation_keeps_portrait_box(self):
+        """90/270 不得交换设备盒（旧全局分支把 A4 变成横向，与预览不一致）。"""
+        w, h = conversion.page_box("A4")
+        for rot in (90, 270, 180):
+            cmd = self._cmd(rotate=rot)
+            self.assertEqual(self._arg(cmd, "-dDEVICEWIDTHPOINTS"), str(w))
+            self.assertEqual(self._arg(cmd, "-dDEVICEHEIGHTPOINTS"), str(h))
+
+    def test_rotation_emits_same_transform_as_preview(self):
+        _, _, ps = conversion.page_transform("A4", 90, 100)
+        self.assertIn(ps, " ".join(self._cmd(rotate=90)))
+        # 预览用的就是同一个 page_transform：报错时两边一起错，不会静默分叉
+        self.assertTrue(ps.startswith("285.5 411 translate"))
+
+    def test_no_transform_for_default_geometry(self):
+        cmd = self._cmd()
+        self.assertNotIn("/BeginPage", " ".join(cmd))
+        self.assertIn("/PageOffset", " ".join(cmd))
+
+    def test_scale_is_applied(self):
+        _, _, ps = conversion.page_transform("A4", 0, 50)
+        self.assertIn("0.5 0.5 scale", ps)
+        self.assertIn(ps, " ".join(self._cmd(scale=50)))
+
+    def test_global_path_uses_raster_cmd(self):
+        """pdf_to_raster 无 per_page 时走 _raster_cmd（同一套几何）。"""
+        seen = []
+        with _patched(conversion, _run=lambda cmd: seen.append(cmd)), \
+             _patched(conversion, _raster_cmd=lambda *a, **k: ["gs", "sentinel"]):
+            conversion.pdf_to_raster("/tmp/x.pdf", "/tmp/x.raster",
+                                     {"paper": "A4", "rotate": 90, "fit": False,
+                                      "pages": (1, 2)})
+        self.assertEqual(seen, [["gs", "sentinel"]])
+
+    def test_per_page_branch_streams_without_concat(self):
+        """逐页分支边渲边写：只保留首片魔数，不再把所有页攒进内存。"""
+        pieces = [b"RAST" + b"a" * 8, b"RAST" + b"b" * 8, b"RAST" + b"c" * 8]
+        calls = []
+
+        def fake_render(pdf, page, paper, fit, ps):
+            calls.append(page)
+            return pieces[page - 1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raster = os.path.join(tmp, "page.raster")
+            with _patched(conversion, _render_page=fake_render):
+                conversion.pdf_to_raster("/tmp/x.pdf", raster,
+                                         {"paper": "A4", "pages": (1, 3),
+                                          "per_page": {"1": {"rotate": 90}}})
+            with open(raster, "rb") as f:
+                data = f.read()
+        self.assertEqual(calls, [1, 2, 3])
+        self.assertEqual(data, pieces[0] + pieces[1][4:] + pieces[2][4:])
+        self.assertEqual(data.count(b"RAST"), 1, "只允许首片保留 4 字节魔数")
+
+
+class RasterGeometryEquivalenceTests(unittest.TestCase):
+    """真实 gs 下：全局路径与逐页路径必须产出**逐字节相同**的栅格。
+
+    这是 P1「旋转/缩放后预览与出纸几何不一致」的终局断言——两条路径都走
+    page_transform + _raster_cmd 时，同一组参数就该是同一份字节。
+    """
+
+    def test_global_and_per_page_rasters_are_identical(self):
+        if not shutil.which("gs"):
+            self.skipTest("gs 不在宿主 PATH（容器里会跑）")
+        with tempfile.TemporaryDirectory() as tmp:
+            # 自己造一张不对称的标定页（不用仓库里的 experiments/cal.pdf：
+            # 那个目录不一定会跟测试一起进容器）
+            ps = os.path.join(tmp, "cal.ps")
+            with open(ps, "w") as f:
+                f.write("%!PS\n"
+                        "0 setgray 100 100 moveto 300 500 lineto 300 100 lineto fill\n"
+                        "0.5 setgray 72 700 moveto 400 700 lineto 400 730 lineto fill\n"
+                        "showpage\n")
+            src = os.path.join(tmp, "in.pdf")
+            conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH",
+                             "-sDEVICE=pdfwrite", "-sOutputFile=" + src, ps])
+            cases = [
+                ({"rotate": 90}, {"1": {"rotate": 90}}),
+                ({"rotate": 90, "scale": 80}, {"1": {"rotate": 90, "scale": 80}}),
+                ({"rotate": 180}, {"1": {"rotate": 180}}),
+                ({"rotate": 270, "scale": 60}, {"1": {"rotate": 270, "scale": 60}}),
+            ]
+            for global_opts, per_page in cases:
+                a = os.path.join(tmp, "a.raster")
+                b = os.path.join(tmp, "b.raster")
+                conversion.pdf_to_raster(src, a, dict(
+                    global_opts, paper="A4", fit=False, pages=(1, 1)))
+                conversion.pdf_to_raster(src, b, dict(
+                    paper="A4", fit=False, pages=(1, 1), per_page=per_page))
+                with open(a, "rb") as fa, open(b, "rb") as fb:
+                    self.assertEqual(fa.read(), fb.read(),
+                                     "参数 %s 下两条路径几何不一致" % (global_opts,))
+
+
+class FakeSock:
+    """9100 发送用的假 socket：记录收到的字节，模拟打印机不回话。"""
+
+    def __init__(self) -> None:
+        self.data = b""
+        self.shutdown_called = False
+        self.closed = False
+
+    def setsockopt(self, *args) -> None: ...
+    def settimeout(self, timeout) -> None: ...
+    def send(self, view) -> int:
+        self.data += bytes(view)
+        return len(view)
+
+    def shutdown(self, how) -> None:
+        self.shutdown_called = True
+
+    def recv(self, n):
+        raise socket.timeout()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class SendToPrinterTests(unittest.TestCase):
+    """9100 发送：分块、重试、失败语义（打印主链路此前零覆盖）。"""
+
+    def test_send_to_printer_sends_all_bytes(self):
+        sock = FakeSock()
+        with _patched(sending.socket, create_connection=lambda *a, **k: sock):
+            sent = sending.send_to_printer(b"x" * 200000)
+        self.assertEqual(sent, 200000)
+        self.assertEqual(len(sock.data), 200000)
+        self.assertTrue(sock.shutdown_called)
+        self.assertTrue(sock.closed)
+
+    def test_send_file_streams_file_contents(self):
+        sock = FakeSock()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "job.kpsl")
+            payload = b"KPSL" + b"" * ((2 * 1024 * 1024) + 123)
+            with open(path, "wb") as f:
+                f.write(payload)
+            with _patched(sending.socket, create_connection=lambda *a, **k: sock):
+                sent = sending.send_file(path)
+        self.assertEqual(sent, len(payload))
+        self.assertEqual(sock.data, payload, "分块发送必须一字节不差")
+
+    def test_retries_then_succeeds(self):
+        sock = FakeSock()
+        attempts = []
+
+        def flaky(*a, **k):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise ConnectionRefusedError("busy")
+            return sock
+
+        with _patched(sending.socket, create_connection=flaky), \
+             _patched(sending.time, sleep=lambda *_: None):
+            sent = sending.send_to_printer(b"abc")
+        self.assertEqual(sent, 3)
+        self.assertEqual(len(attempts), 3, "打印机忙时应重试 3 次")
+
+    def test_all_attempts_fail_raises(self):
+        def always(*a, **k):
+            raise ConnectionRefusedError("busy")
+
+        with _patched(sending.socket, create_connection=always), \
+             _patched(sending.time, sleep=lambda *_: None):
+            with self.assertRaises(RuntimeError) as ctx:
+                sending.send_to_printer(b"abc")
+        self.assertIn("打印机未响应", str(ctx.exception))
+
+    def test_empty_payload_is_an_error(self):
+        sock = FakeSock()
+        with _patched(sending.socket, create_connection=lambda *a, **k: sock), \
+             _patched(sending.time, sleep=lambda *_: None):
+            with self.assertRaises(RuntimeError):
+                sending.send_to_printer(b"")
+
+
+class RasterToKpslTests(unittest.TestCase):
+    """滤镜调用 + S/C 块就地修正（用假滤镜，不需要真 rastertokpsl_A3）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="kpsl-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.raster = os.path.join(self.tmp, "page.raster")
+        with open(self.raster, "wb") as f:
+            f.write(b"RAST" + b"\x00" * 64)
+
+    def _filter(self, mode: str, payload: bytes = b"") -> str:
+        """造一个假滤镜：mode=ok 时原样吐 payload，mode=exit 时非零退出。"""
+        base = os.path.join(self.tmp, "fakefilter-" + mode)
+        with open(base + ".mode", "w") as f:
+            f.write(mode)
+        with open(base + ".payload", "wb") as f:
+            f.write(payload)
+        with open(base, "w") as f:
+            f.write("#!%s\n" % sys.executable)
+            f.write(
+                "import sys\n"
+                "base = sys.argv[0]\n"
+                "mode = open(base + '.mode').read().strip()\n"
+                "if mode == 'exit':\n"
+                "    sys.exit(3)\n"
+                "data = open(base + '.payload', 'rb').read()\n"
+                "sys.stdout.buffer.write(data if mode == 'ok' else b'XXXX')\n")
+        os.chmod(base, 0o755)
+        return base
+
+    @staticmethod
+    def _payload() -> bytes:
+        # LSPK 魔数 + J 块 + S 块（第 3 个双字待修正）+ C 块（第 3 字节是单双面）
+        return (b"LSPK" + _block(b"J", 2) + _block(b"S", 4)
+                + _block(b"C", 1) + _block(b"E", 0))
+
+    def test_patches_s_field_and_duplex_in_place(self):
+        kpsl = os.path.join(self.tmp, "job.kpsl")
+        filt = self._filter("ok", self._payload())
+        opts = {"paper": "A4", "duplex": "long", "copies": 1, "title": "t"}
+        with _patched(conversion, FILTER=filt):
+            size = conversion.raster_to_kpsl(self.raster, kpsl, opts, "ab12")
+        self.assertEqual(size, os.path.getsize(kpsl))
+        with open(kpsl, "rb") as f:
+            data = f.read()
+        self.assertTrue(data.startswith(b"LSPK"))
+        # S 块：LSPK(4) + J 块(12+8) 之后是 S 块头，body 第 3 个双字 = 0x10000
+        s_body = 4 + (12 + 2 * 4) + 12
+        self.assertEqual(struct.unpack("<I", data[s_body + 8:s_body + 12])[0], 0x10000)
+        # C 块：单双面标志写进 body 第 3 字节
+        c_body = s_body + 4 * 4 + 12
+        self.assertEqual(data[c_body + 2], 1)
+
+    def test_simplex_leaves_duplex_flag_untouched(self):
+        kpsl = os.path.join(self.tmp, "job.kpsl")
+        filt = self._filter("ok", self._payload())
+        opts = {"paper": "A4", "duplex": "off", "copies": 1}
+        with _patched(conversion, FILTER=filt):
+            conversion.raster_to_kpsl(self.raster, kpsl, opts, "ab12")
+        with open(kpsl, "rb") as f:
+            data = f.read()
+        c_body = 4 + (12 + 2 * 4) + 12 + 4 * 4 + 12
+        self.assertEqual(data[c_body + 2], 0)
+
+    def test_filter_failure_raises(self):
+        kpsl = os.path.join(self.tmp, "job.kpsl")
+        filt = self._filter("exit")
+        with _patched(conversion, FILTER=filt):
+            with self.assertRaises(RuntimeError) as ctx:
+                conversion.raster_to_kpsl(self.raster, kpsl,
+                                          {"paper": "A4"}, "ab12")
+        self.assertIn("filter exit", str(ctx.exception))
+
+    def test_bad_magic_raises(self):
+        kpsl = os.path.join(self.tmp, "job.kpsl")
+        filt = self._filter("magic")
+        with _patched(conversion, FILTER=filt):
+            with self.assertRaises(RuntimeError) as ctx:
+                conversion.raster_to_kpsl(self.raster, kpsl,
+                                          {"paper": "A4"}, "ab12")
+        self.assertIn("bad magic", str(ctx.exception))
+
+    def test_missing_filter_raises(self):
+        with _patched(conversion, FILTER=os.path.join(self.tmp, "nope")):
+            with self.assertRaises(RuntimeError):
+                conversion.raster_to_kpsl(self.raster,
+                                          os.path.join(self.tmp, "x.kpsl"),
+                                          {"paper": "A4"}, "ab12")
+
+
+class PrintPipelineTests(unittest.TestCase):
+    """_process_job 状态机：成功/转换失败/发送失败/预算超限。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pipeline-")
+        self.job_id = "wf" + uuid.uuid4().hex[:6]
+        self.workdir = os.path.join(self.tmp, self.job_id)
+        os.makedirs(self.workdir)
+        self._old_dir = jobs.JOBS_DIR
+        jobs.JOBS_DIR = self.tmp
+        with jobs._lock:
+            jobs._jobs[self.job_id] = {
+                "id": self.job_id, "name": "t.pdf", "size": 10, "copies": 1,
+                "duplex": "off", "paper": "A4", "dpi": 600, "fit": False,
+                "rotate": 0, "scale": 100, "pages": None, "per_page": {},
+                "status": "pending", "message": "排队中",
+                "client_ip": "10.0.0.1", "created_ts": time.time(),
+            }
+
+    def tearDown(self):
+        with jobs._lock:
+            jobs._jobs.pop(self.job_id, None)
+            while self.job_id in jobs._queue:
+                jobs._queue.remove(self.job_id)
+        jobs.JOBS_DIR = self._old_dir
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        _delete_db_jobs(self.job_id)
+
+    def _job(self):
+        return jobs._jobs[self.job_id]
+
+    @staticmethod
+    def _write_raster(pdf, raster, opts):
+        with open(raster, "wb") as f:
+            f.write(b"RAST" + b"\x00" * 8)
+
+    @staticmethod
+    def _pdf(job, workdir):
+        path = os.path.join(workdir, "job.pdf")
+        with open(path, "wb") as f:
+            f.write(b"%PDF-1.4")
+        return path
+
+    def test_happy_path_done_and_cleans_partials(self):
+        seen = {}
+
+        def fake_raster(pdf, raster, opts):
+            seen["opts"] = dict(opts)
+            with open(raster, "wb") as f:
+                f.write(b"RAST" + b"\x00" * 32)
+
+        def fake_kpsl(raster, kpsl, opts, jid):
+            with open(kpsl, "wb") as f:
+                f.write(b"LSPK" + b"\x00" * 8)
+            return os.path.getsize(kpsl)
+
+        def fake_send(path):
+            seen["sent"] = path
+            seen["sent_exists"] = os.path.isfile(path)
+            return 12
+
+        with _patched(conversion, job_pdf=self._pdf,
+                      resolve_pages=lambda pdf, pages: (1, 2),
+                      check_print_budget=lambda n, paper: seen.setdefault("budget", (n, paper)),
+                      pdf_to_raster=fake_raster,
+                      patch_raster_header=lambda *a: 2,
+                      raster_to_kpsl=fake_kpsl), \
+             _patched(sending, send_file=fake_send):
+            jobs._process_job(self.job_id)
+
+        job = self._job()
+        self.assertEqual(job["status"], "done")
+        self.assertIn("已发送到打印机", job["message"])
+        self.assertIsNotNone(job.get("finished_ts"))
+        self.assertEqual(seen["budget"], (2, "A4"), "预算闸门要按页数与纸张卡")
+        self.assertEqual(seen["opts"]["scale"], 100)
+        self.assertTrue(seen["sent_exists"], "发送时 KPSL 必须还在盘上")
+        self.assertFalse(os.path.exists(os.path.join(self.workdir, "page.raster")))
+        self.assertFalse(os.path.exists(os.path.join(self.workdir, "job.kpsl")))
+
+    def test_conversion_joberror_message_surfaces(self):
+        def boom(job, workdir):
+            raise JobError("不支持的文件格式：.exe")
+
+        with _patched(conversion, job_pdf=boom):
+            jobs._process_job(self.job_id)
+        job = self._job()
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["message"], "不支持的文件格式：.exe")
+
+    def test_conversion_crash_uses_generic_message(self):
+        def boom(job, workdir):
+            raise ValueError("boom")
+
+        with _patched(conversion, job_pdf=boom):
+            jobs._process_job(self.job_id)
+        job = self._job()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("文件转换失败", job["message"])
+
+    def test_budget_exceeded_blocks_before_rendering(self):
+        rendered = []
+
+        def deny(pages, paper):
+            raise JobError("本次要打印 201 页，超过单次上限 200 页，请拆分后分次打印")
+
+        with _patched(conversion, job_pdf=self._pdf,
+                      resolve_pages=lambda pdf, pages: (1, 201),
+                      check_print_budget=deny,
+                      pdf_to_raster=lambda *a: rendered.append(1)):
+            jobs._process_job(self.job_id)
+        self.assertEqual(rendered, [], "超限必须在开始渲染之前拦住")
+        self.assertEqual(self._job()["status"], "error")
+        self.assertIn("超过单次上限", self._job()["message"])
+
+    def test_send_failure_marks_error_and_cleans_partials(self):
+        def fake_kpsl(raster, kpsl, opts, jid):
+            with open(kpsl, "wb") as f:
+                f.write(b"LSPK")
+            return 4
+
+        def fail_send(path):
+            raise RuntimeError("printer down")
+
+        with _patched(conversion, job_pdf=self._pdf,
+                      resolve_pages=lambda pdf, pages: (1, 1),
+                      check_print_budget=lambda n, paper: None,
+                      pdf_to_raster=self._write_raster,
+                      patch_raster_header=lambda *a: 1,
+                      raster_to_kpsl=fake_kpsl), \
+             _patched(sending, send_file=fail_send):
+            jobs._process_job(self.job_id)
+
+        job = self._job()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("发送失败", job["message"])
+        self.assertFalse(os.path.exists(os.path.join(self.workdir, "job.kpsl")),
+                         "失败后不能把 KPSL 留到 KEEP_DAYS")
+
+    def test_render_crash_maps_to_chinese_message(self):
+        def boom(pdf, raster, opts):
+            raise OSError("gs died")
+
+        with _patched(conversion, job_pdf=self._pdf,
+                      resolve_pages=lambda pdf, pages: (1, 1),
+                      check_print_budget=lambda n, paper: None,
+                      pdf_to_raster=boom):
+            jobs._process_job(self.job_id)
+        self.assertEqual(self._job()["status"], "error")
+        self.assertIn("页面渲染失败", self._job()["message"])
+
+
+class PushJobAtomicTests(unittest.TestCase):
+    """同一记录并发入队必须只成功一次（P1：双击「开始打印」不能打两遍纸）。"""
+
+    def setUp(self):
+        self.id = "pj" + uuid.uuid4().hex[:6]
+        self.addCleanup(self._cleanup)
+        self.addCleanup(_delete_db_jobs, self.id)
+
+    def _cleanup(self):
+        with jobs._lock:
+            jobs._jobs.pop(self.id, None)
+            while self.id in jobs._queue:
+                jobs._queue.remove(self.id)
+
+    def _job(self, status="pending"):
+        return {"id": self.id, "name": "a.pdf", "size": 1, "copies": 1,
+                "duplex": "off", "paper": "A4", "dpi": 600, "fit": False,
+                "rotate": 0, "pages": None, "status": status,
+                "message": "", "client_ip": "-", "created_ts": time.time()}
+
+    def test_second_push_of_same_id_conflicts(self):
+        jobs._push_job(self._job())
+        with self.assertRaises(jobs.RecordConflict):
+            jobs._push_job(self._job())
+        with jobs._lock:
+            self.assertEqual(jobs._queue.count(self.id), 1, "不能重复入队")
+
+    def test_claim_from_unprinted_is_allowed_once(self):
+        with jobs._lock:
+            jobs._jobs[self.id] = self._job(status="unprinted")
+        jobs._push_job(self._job())
+        self.assertEqual(jobs._jobs[self.id]["status"], "pending")
+        with self.assertRaises(jobs.RecordConflict):
+            jobs._push_job(self._job())
+
+    def test_unrelated_new_job_is_fine(self):
+        other = self._job()
+        other["id"] = self.id + "-b"
+        jobs._push_job(self._job())
+        jobs._push_job(other)
+        self.addCleanup(lambda: (jobs._lock.acquire(), jobs._jobs.pop(other["id"], None),
+                                 jobs._queue.remove(other["id"]) if other["id"] in jobs._queue else None,
+                                 jobs._lock.release()))
+
+
+class ListJobsTests(unittest.TestCase):
+    """分页/排序：小 limit 走 nlargest，顺序与全量排序一致。"""
+
+    def setUp(self):
+        self.ids = ["lj" + uuid.uuid4().hex[:6] for _ in range(5)]
+        with jobs._lock:
+            for i, jid in enumerate(self.ids):
+                jobs._jobs[jid] = {"id": jid, "created_ts": 1000 + i,
+                                   "status": "done"}
+
+    def tearDown(self):
+        with jobs._lock:
+            for jid in self.ids:
+                jobs._jobs.pop(jid, None)
+
+    def _mine(self, items):
+        return [j["created_ts"] for j in items if j["id"] in self.ids]
+
+    def test_full_list_is_desc(self):
+        self.assertEqual(self._mine(jobs.list_jobs()), [1004, 1003, 1002, 1001, 1000])
+
+    def test_limit_matches_prefix_of_full_list(self):
+        full = self._mine(jobs.list_jobs())
+        self.assertEqual(self._mine(jobs.list_jobs(2)), full[:2])
+
+    def test_offset_paging(self):
+        full = self._mine(jobs.list_jobs())
+        self.assertEqual(self._mine(jobs.list_jobs(2, 2)), full[2:4])
+
+    def test_zero_limit_returns_empty(self):
+        self.assertEqual(jobs.list_jobs(0), [])
+
+
+class UpdatePersistenceTests(unittest.TestCase):
+    """_update 只把快照交给 SQLite（锁内不做磁盘 I/O）。"""
+
+    def test_save_receives_snapshot_not_live_dict(self):
+        job_id = "up" + uuid.uuid4().hex[:6]
+        with jobs._lock:
+            jobs._jobs[job_id] = {"id": job_id, "status": "pending"}
+
+        captured = []
+        with _patched(jobs, _save=lambda snapshot: captured.append(snapshot)):
+            jobs._update(job_id, status="done")
+        try:
+            self.assertEqual(captured[0]["status"], "done")
+            self.assertIsNot(captured[0], jobs._jobs[job_id],
+                             "必须传快照：锁外写库期间活字典可能被其它线程改")
+        finally:
+            with jobs._lock:
+                jobs._jobs.pop(job_id, None)
+
+
+class ImageFrameLimitTests(unittest.TestCase):
+    """多帧图片：帧数与累计像素双闸门（P1：单帧上限挡不住多帧）。"""
+
+    def setUp(self):
+        if not conversion.HAVE_PIL:
+            self.skipTest("未安装 Pillow")
+        self.tmp = tempfile.mkdtemp(prefix="img-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        from PIL import Image
+        frames = [Image.new("RGB", (40, 30), (i * 20, 0, 0)) for i in range(4)]
+        self.gif = os.path.join(self.tmp, "multi.gif")
+        frames[0].save(self.gif, save_all=True, append_images=frames[1:], format="GIF")
+
+    def test_frame_count_guard(self):
+        with _patched(conversion, MAX_IMAGE_FRAMES=2):
+            with self.assertRaises(JobError) as ctx:
+                conversion.to_pdf(self.gif, self.tmp)
+        self.assertIn("页数过多", str(ctx.exception))
+
+    def test_cumulative_pixel_guard(self):
+        with _patched(conversion, MAX_IMAGE_TOTAL_PIXELS=100):
+            with self.assertRaises(JobError) as ctx:
+                conversion.to_pdf(self.gif, self.tmp)
+        self.assertIn("像素总量过大", str(ctx.exception))
+
+    def test_within_budget_still_converts(self):
+        count = conversion.pdf_page_count(conversion.to_pdf(self.gif, self.tmp))
+        self.assertGreaterEqual(count, 1)
+
+
+class PreviewJobPdfNameTests(unittest.TestCase):
+    """上传文件恰好叫 job.pdf 时预览必须可用（P2：旧实现先拷贝后删，把唯一副本删了）。"""
+
+    def test_upload_named_job_pdf_survives(self):
+        if not shutil.which("pdfinfo"):
+            self.skipTest("pdfinfo 不在宿主 PATH（容器里会跑）")
+        source = jobs.make_test_pdf() if shutil.which("gs") else None
+        if not source:
+            self.skipTest("需要 gs 生成测试 PDF")
+        with open(source, "rb") as f:
+            payload = f.read()
+        result = preview.build_preview([("job.pdf", payload)], {"paper": "A4"})
+        try:
+            pdir = os.path.join(PREVIEW_DIR, result["token"])
+            self.assertTrue(os.path.isfile(os.path.join(pdir, "job.pdf")))
+            self.assertGreaterEqual(result["pages"], 1)
+        finally:
+            shutil.rmtree(os.path.join(PREVIEW_DIR, result["token"]), ignore_errors=True)
+
+
+class PurgeLockTests(unittest.TestCase):
+    """清理过期预览时不得弹掉正在使用的 token 锁（P2：否则并发读改写 meta.json）。"""
+
+    def test_in_use_lock_is_kept(self):
+        token = "tk" + uuid.uuid4().hex[:6]
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        old = time.time() - (preview.PREVIEW_KEEP_HOURS + 1) * 3600
+        os.utime(pdir, (old, old))
+        lock = threading.Lock()
+        with preview._LOCKS_GUARD:
+            preview._LOCKS[token] = lock
+        lock.acquire()
+        try:
+            preview.purge_previews()
+            self.assertFalse(os.path.isdir(pdir), "过期目录应被回收")
+            with preview._LOCKS_GUARD:
+                self.assertIs(preview._LOCKS.get(token), lock,
+                              "在用的锁被弹掉 → 下一个请求会拿到新锁")
+        finally:
+            lock.release()
+            with preview._LOCKS_GUARD:
+                preview._LOCKS.pop(token, None)
+            shutil.rmtree(pdir, ignore_errors=True)
+
+    def test_idle_lock_is_reclaimed(self):
+        token = "ti" + uuid.uuid4().hex[:6]
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        old = time.time() - (preview.PREVIEW_KEEP_HOURS + 1) * 3600
+        os.utime(pdir, (old, old))
+        with preview._LOCKS_GUARD:
+            preview._LOCKS[token] = threading.Lock()
+        try:
+            preview.purge_previews()
+            with preview._LOCKS_GUARD:
+                self.assertNotIn(token, preview._LOCKS)
+        finally:
+            shutil.rmtree(pdir, ignore_errors=True)
+            with preview._LOCKS_GUARD:
+                preview._LOCKS.pop(token, None)
+
+
+class SubmitScaleTests(unittest.TestCase):
+    """打印任务必须带上预览的全局缩放（P1：否则 80% 预览按 100% 出纸）。"""
+
+    def test_meta_scale_reaches_job(self):
+        token = uuid.uuid4().hex[:16]
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        self.addCleanup(shutil.rmtree, pdir, True)
+        with open(os.path.join(pdir, "job.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4\n")
+        with open(os.path.join(pdir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "s.pdf", "paper": "A4", "scale": 80}, f)
+        with _patched(conversion, pdf_page_count=lambda _p: 2), \
+             _patched(conversion, check_print_budget=lambda n, paper: None):
+            job = jobs.submit_print({"token": token}, [], "10.0.0.1")
+        self.addCleanup(_delete_db_jobs, job["id"])
+        self.addCleanup(self._drop, job["id"])
+        self.assertEqual(job["scale"], 80)
+
+    @staticmethod
+    def _drop(job_id):
+        with jobs._lock:
+            jobs._jobs.pop(job_id, None)
+            while job_id in jobs._queue:
+                jobs._queue.remove(job_id)
+
+    def test_budget_is_enforced_for_token_path(self):
+        token = uuid.uuid4().hex[:16]
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        self.addCleanup(shutil.rmtree, pdir, True)
+        with open(os.path.join(pdir, "job.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4\n")
+        with open(os.path.join(pdir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "s.pdf", "paper": "A4"}, f)
+
+        def deny(pages, paper):
+            raise JobError("本次要打印 999 页，超过单次上限 200 页，请拆分后分次打印")
+
+        with _patched(conversion, pdf_page_count=lambda _p: 999), \
+             _patched(conversion, check_print_budget=deny):
+            with self.assertRaises(JobError):
+                jobs.submit_print({"token": token}, [], "10.0.0.1")
+
+
 if __name__ == "__main__":
     unittest.main()
+
