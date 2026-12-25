@@ -24,6 +24,8 @@
 
 ### Fixed
 
+- **修复 `podman-compose` 通过根目录软链起栈时的构建失败**：`OSError: Dockerfile not found in .../taskalfa-print/Dockerfile`。根因是 `podman-compose` 对软链的处理会把「软链所在目录的上一级」当基准，`context: ..` 因此多退一层。现改为 `${WORKSPACE_DIR}` 变量（默认值即当前部署路径），两种调用方式（根目录软链 / 仓库内直接）解析结果完全一致。
+- 同时修正 `build.context` 指向：上一版把 context 改成工作区根，会让 Dockerfile 的 `COPY app/`、`COPY requirements.txt` 找不到源文件（它们相对于仓库根）。现 context 分别为 `${WORKSPACE_DIR}/taskalfa-print` 与 `${WORKSPACE_DIR}/print_vue`。
 - 损坏图片不再以未捕获异常上浮成 500：`to_pdf` 的图片分支包 `JobError`，用户看到「图片文件已损坏或格式不受支持」而非「服务处理失败」。
 - 预览 `meta.json` 解析失败时只回退几何参数、不再静默 `pass`：现在记 `warning` 并带堆栈，避免「打印与预览不一致」却无从排查。
 - `experiments/offline_e2e.py` 修正端口语义：原先传 `-e WEB_PORT=18099` 但镜像 entrypoint 写死 8080，探测端口与实际不符；现统一用 `APP_PORT`。

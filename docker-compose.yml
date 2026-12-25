@@ -4,14 +4,27 @@
 # 构建：先用 `podman build --format docker --http-proxy=false` 预构建两个镜像
 #       （OCI 格式构建会静默忽略 HEALTHCHECK，详见 README「一键部署」）
 #
-# 路径约定：本文件位于 taskalfa-print/ 内，`..` 即工作区根目录（print_vue 的同级）。
-# 以前这里写的是 /home/ruanfumin/... 绝对路径，换机器/换用户名就失效。
+# ⚠️ 关于 build.context 为什么用变量而不是 `..`
+#   podman-compose 在**通过根目录软链**调用时，会把软链所在目录的**上一级**
+#   当成基准目录（实测：软链在 print_server/，却把 dev_project/ 当基准），
+#   导致 `context: ..` 多退一层、build 报
+#   `OSError: Dockerfile not found in .../dev_project/taskalfa-print/Dockerfile`。
+#   而直接在 taskalfa-print/ 内调用时 `..` 又是对的——两种调用方式冲突。
+#   因此改用显式变量，默认值即当前部署的绝对路径；变量插值的结果**不再**
+#   被 podman-compose 拼接基准目录，两种调用方式行为一致。
+#
+#   换机器/换用户名时，二选一：
+#     a) 设环境变量：WORKSPACE_DIR=/your/path/to/print_server podman-compose up -d
+#     b) 直接改下面两处默认值
+#
+#   注意 context 必须指向**各自仓库目录**（不是工作区根）：两个 Dockerfile 的
+#   COPY 路径（app/、requirements.txt、rastertokpsl_A3）都是相对于仓库根的。
 services:
   print-backend:
     image: tasklafa-print-backend:latest
     build:
-      context: ..
-      dockerfile: taskalfa-print/Dockerfile
+      context: ${WORKSPACE_DIR:-/home/ruanfumin/Documents/dev_project/print_server}/taskalfa-print
+      dockerfile: Dockerfile
     container_name: print-backend
     restart: unless-stopped
     environment:
@@ -27,7 +40,7 @@ services:
   print-web:
     image: tasklafa-print-web:latest
     build:
-      context: ../print_vue
+      context: ${WORKSPACE_DIR:-/home/ruanfumin/Documents/dev_project/print_server}/print_vue
       dockerfile: Dockerfile
     container_name: print-web
     ports:
