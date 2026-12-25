@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse, Response
 
+from app import logging_setup
 from app.errors import JobError, PayloadTooLarge
 from app.routers import health as health_router
 from app.routers import jobs as jobs_router
@@ -92,6 +93,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     """装配 FastAPI 应用：挂路由、装错误转换与日志降噪，返回 app。"""
+    # 先配日志：后面 lifespan 里的存储恢复/预热都要用 INFO 级别的日志留痕
+    logging_setup.configure()
     app = FastAPI(lifespan=lifespan)
     app.include_router(health_router.router)
     app.include_router(state_router.router)

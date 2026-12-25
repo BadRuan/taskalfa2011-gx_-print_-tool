@@ -70,6 +70,11 @@ MAX_RASTER_BYTES: int = int(os.environ.get("MAX_RASTER_BYTES", str(2 * 1024 ** 3
 
 # 画面上限：多帧图片（多页 TIFF/GIF）以前只按**单帧**像素控总量，
 # 帧数不限 → 300 MB 上传额度内就能把内存吃干。现在同时限制帧数与累计像素。
+# 日志级别：uvicorn 把 root logger 留在 WARNING，本项目大量 logging.info
+# （缓存命中、OOXML 预处理、启动恢复…）默认看不见。这里给 `app` logger 单独设级别，
+# 设成 WARNING 即回到「只打异常」的旧观感（见 app/logging_setup.py）。
+LOG_LEVEL: str = os.environ.get("LOG_LEVEL", "INFO")
+
 MAX_IMAGE_FRAMES: int = int(os.environ.get("MAX_IMAGE_FRAMES", "50"))
 MAX_IMAGE_TOTAL_PIXELS: int = int(
     os.environ.get("MAX_IMAGE_TOTAL_PIXELS", str(200_000_000)))

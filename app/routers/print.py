@@ -12,6 +12,8 @@ from app.errors import JobError
 from app.schemas import job_wire
 from app.services import jobs
 
+log = logging.getLogger(__name__)
+
 router = APIRouter()
 
 _INTERNAL_ERROR = "服务处理失败，请稍后重试"
@@ -28,7 +30,7 @@ async def submit_print(request: Request) -> dict[str, Any]:
     except JobError:
         raise                      # → 400 / 413 全局处理器（错误体 {"error": ...}）
     except Exception:
-        logging.exception("提交打印作业异常")
+        log.exception("提交打印作业异常")
         raise HTTPException(500, _INTERNAL_ERROR)
     return {"ok": True, "job": job_wire(jobs.job_view(job))}
 
@@ -42,6 +44,6 @@ async def submit_test(request: Request) -> dict[str, Any]:
     except JobError:
         raise
     except Exception:
-        logging.exception("生成测试页异常")
+        log.exception("生成测试页异常")
         raise HTTPException(500, _INTERNAL_ERROR)
     return {"ok": True, "job": job_wire(jobs.job_view(job))}

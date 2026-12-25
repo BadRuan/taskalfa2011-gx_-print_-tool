@@ -119,6 +119,15 @@ podman-compose up -d
 OCI 格式构建会**静默忽略 Dockerfile 的 HEALTHCHECK**（项目自述限制）。先用 `podman build --format docker`
 预构建、`up` 直接引用镜像，健康检查才生效。
 
+> ⚠️ **`--force-recreate` 会连带重建镜像**（实测 2026-12-25，podman-compose 1.6）：
+> `podman-compose up -d --force-recreate` 会用它自己的 OCI build 覆盖你刚 `podman build --format docker`
+> 出来的同名镜像，HEALTHCHECK 因此**静默丢失**（`podman inspect <容器> --format '{{json .Config.Healthcheck}}'`
+> 变成 `null`，且不会有任何报错）。需要重建容器时一定加 `--no-build`：
+> ```bash
+> podman build --format docker --http-proxy=false -t tasklafa-print-backend:latest taskalfa-print
+> podman-compose up -d --no-build --force-recreate print-backend
+> ```
+
 ### ⚠️ compose 的 build.context 为什么用 `${WORKSPACE_DIR}` 而不是 `..`
 
 实测坑（2026-12-25）：**podman-compose 通过根目录软链调用时，会把`软链所在目录的上一级`当成
@@ -163,6 +172,8 @@ OSError: Dockerfile not found in .../dev_project/taskalfa-print/Dockerfile
 ```bash
 podman build --format docker --http-proxy=false -t tasklafa-print-backend:latest taskalfa-print
 podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据不受影响
+# 需要强制重建容器时加 --no-build，否则 podman-compose 会自己重建 OCI 镜像（丢 HEALTHCHECK）
+# podman-compose up -d --no-build --force-recreate print-backend
 ```
 
 ### 环境变量
@@ -179,6 +190,7 @@ podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据�
 | `MAX_RASTER_BYTES` | `2147483648`（2 GiB） | 单次打印的中间数据（光栅）体积上限；同时校验磁盘余量（光栅+KPSL 双份 + 256 MB） |
 | `MAX_IMAGE_FRAMES` | `50` | 多帧图片（多页 TIFF/GIF）帧数上限 |
 | `MAX_IMAGE_TOTAL_PIXELS` | `200000000` | 多帧图片**累计**像素上限（不是单帧），防多帧把内存吃干 |
+| `LOG_LEVEL` | `INFO` | `app.*` 日志器级别（uvicorn 把 root 留在 WARNING，不设这个就看不到「缓存命中」「OOXML 预处理」这类 INFO 日志）；设 `WARNING` 即回到只打异常 |
 | `DATA_HOST_DIR` | `/home/ruanfumin/Documents/Docker/tasklafa_print/data` | **宿主**数据目录（compose 变量），换机器/换用户时用它覆盖挂载源 |
 | `WORKSPACE_DIR` | `/home/ruanfumin/Documents/dev_project/print_server` | **工作区根**（两个仓库的共同上级），决定 compose 的 `build.context`；换机器时覆盖实现可移植 |
 

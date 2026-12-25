@@ -198,6 +198,11 @@ def _process_job(job_id: str) -> None:
         try:
             # 流式发送：KPSL 可能到 GB 级，不再 f.read() 整份进内存
             sending.send_file(kpsl)
+        except sending.SendError as exc:
+            # 已发出部分数据：消息里带有字节数与「未自动重试」，原样给用户看
+            log.error("发送到打印机中断 (job=%s, 已发 %d 字节): %s",
+                      job_id, exc.sent, exc)
+            raise JobError(str(exc))
         except Exception:
             traceback.print_exc()
             raise JobError("发送失败：打印机未响应或未就绪，请检查打印机状态")

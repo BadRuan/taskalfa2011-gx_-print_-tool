@@ -5,7 +5,9 @@ import asyncio
 import contextlib
 import io
 import json
+import logging
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -20,6 +22,7 @@ import zipfile
 
 from app import config
 from app.errors import JobError
+from app import config, logging_setup
 from app.services import conversion, db, jobs, ooxml, preview, printer, sending
 from app.services.preview import PREVIEW_DIR, build_preview, group_runs, render_preview_page
 
@@ -1997,6 +2000,244 @@ class SendToPrinterTests(unittest.TestCase):
              _patched(sending.time, sleep=lambda *_: None):
             with self.assertRaises(RuntimeError):
                 sending.send_to_printer(b"")
+
+
+class SendRetrySafetyTests(unittest.TestCase):
+    """已发出数据的连接**不得**重试（否则打印机收到「残稿 + 完整稿」）。
+
+    KPSL 是无事务的裸字节流：重连后从头再发一遍，可能重复出纸或错页。
+    只有「一个字节都没发出去」的失败（拒连/连上即断）才可以重试。
+    """
+
+    def _sock_failing_after(self, ok_bytes: int):
+        """造一个前 ok_bytes 字节正常、之后抛 ConnectionResetError 的假 socket。"""
+        sock = FakeSock()
+        original_send = sock.send
+        limit = ok_bytes
+
+        def send(view) -> int:
+            nonlocal limit
+            if limit <= 0:
+                raise ConnectionResetError("peer reset")
+            take = min(limit, len(view))
+            limit -= take
+            return original_send(view[:take])
+
+        sock.send = send
+        return sock
+
+    def test_partial_send_is_not_retried(self):
+        sock = self._sock_failing_after(100000)
+        connects = []
+        with _patched(sending.socket, create_connection=lambda *a, **k: connects.append(1) or sock), \
+             _patched(sending.time, sleep=lambda *_: None):
+            with self.assertRaises(sending.SendError) as ctx:
+                sending.send_to_printer(b"x" * 200000)
+        self.assertEqual(len(connects), 1, "已发出数据后不能再连一次重发整份流")
+        self.assertEqual(ctx.exception.sent, 100000)
+        self.assertIn("未自动重试", str(ctx.exception))
+        self.assertIn("100000", str(ctx.exception))
+
+    def test_partial_send_leaves_no_retry_noise(self):
+        """重试间隔的 5 秒不能被耗掉：失败要立刻返回给用户。"""
+        sock = self._sock_failing_after(10)
+        slept = []
+        with _patched(sending.socket, create_connection=lambda *a, **k: sock), \
+             _patched(sending.time, sleep=lambda s: slept.append(s)):
+            with self.assertRaises(sending.SendError):
+                sending.send_file(self._tmpfile(b"y" * 5000))
+        self.assertEqual(slept, [], "部分发送失败不应进入重试等待")
+
+    def test_zero_bytes_sent_is_retried(self):
+        """连上就断（一个字节没发出去）仍是安全可重试的。"""
+        sock = self._sock_failing_after(0)
+        connects = []
+
+        def flaky(*a, **k):
+            connects.append(1)
+            return sock
+
+        with _patched(sending.socket, create_connection=flaky), \
+             _patched(sending.time, sleep=lambda *_: None):
+            with self.assertRaises(RuntimeError):
+                sending.send_to_printer(b"abc")
+        self.assertEqual(len(connects), sending.SEND_RETRIES,
+                         "零字节失败应按次数重试")
+
+    def test_partial_write_per_call_does_not_lose_bytes(self):
+        """send() 只写一部分时必须续写，不能当成“这片写完了”。"""
+        class DribbleSock(FakeSock):
+            def send(self, view) -> int:
+                take = min(7, len(view))     # 每次只写 7 字节
+                self.data += bytes(view[:take])
+                return take
+
+        sock = DribbleSock()
+        payload = b"Z" * 1000
+        with _patched(sending.socket, create_connection=lambda *a, **k: sock):
+            sent = sending.send_to_printer(payload)
+        self.assertEqual(sent, len(payload))
+        self.assertEqual(sock.data, payload, "部分写入必须续写，否则 KPSL 会缺字节")
+
+    def test_empty_payload_is_not_retried(self):
+        sock = FakeSock()
+        connects = []
+
+        def conn(*a, **k):
+            connects.append(1)
+            return sock
+
+        with _patched(sending.socket, create_connection=conn), \
+             _patched(sending.time, sleep=lambda *_: None):
+            with self.assertRaises(RuntimeError) as ctx:
+                sending.send_to_printer(b"")
+        self.assertEqual(len(connects), 1, "空数据不是「打印机忙」，不该重试")
+        self.assertIn("empty payload", str(ctx.exception))
+
+    def test_missing_file_fails_fast(self):
+        connects = []
+        with _patched(sending.socket, create_connection=lambda *a, **k: connects.append(1)), \
+             _patched(sending.time, sleep=lambda *_: None):
+            with self.assertRaises(RuntimeError) as ctx:
+                sending.send_file("/tmp/definitely-missing-kpsl-xyz")
+        self.assertEqual(connects, [], "本地文件缺失不该去连打印机")
+        self.assertIn("不存在", str(ctx.exception))
+
+    @staticmethod
+    def _tmpfile(payload: bytes) -> str:
+        fd, path = tempfile.mkstemp(suffix=".kpsl")
+        os.write(fd, payload)
+        os.close(fd)
+        return path
+
+
+class WorkerSendMessageTests(unittest.TestCase):
+    """部分发送失败要原样把「已发 N 字节、未自动重试」告诉用户，而不是笼统的失败。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sendmsg-")
+        self.job_id = "wm" + uuid.uuid4().hex[:6]
+        os.makedirs(os.path.join(self.tmp, self.job_id))
+        self._old = jobs.JOBS_DIR
+        jobs.JOBS_DIR = self.tmp
+        with jobs._lock:
+            jobs._jobs[self.job_id] = {
+                "id": self.job_id, "name": "t.pdf", "size": 1, "copies": 1,
+                "duplex": "off", "paper": "A4", "dpi": 600, "fit": False,
+                "rotate": 0, "scale": 100, "pages": None, "per_page": {},
+                "status": "pending", "message": "", "client_ip": "-",
+                "created_ts": time.time()}
+
+    def tearDown(self):
+        with jobs._lock:
+            jobs._jobs.pop(self.job_id, None)
+            while self.job_id in jobs._queue:
+                jobs._queue.remove(self.job_id)
+        jobs.JOBS_DIR = self._old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        _delete_db_jobs(self.job_id)
+
+    def test_send_error_message_surfaces_to_user(self):
+        def boom(_path):
+            raise sending.SendError(
+                "已向打印机发送 4096 字节后中断，为避免重复打印未自动重试；"
+                "请检查打印机与网络后重新提交", 4096)
+
+        with _patched(conversion, job_pdf=lambda job, wd: "/tmp/x.pdf",
+                      resolve_pages=lambda pdf, pages: (1, 1),
+                      check_print_budget=lambda n, paper: None,
+                      pdf_to_raster=lambda pdf, raster, opts: open(raster, "wb").close(),
+                      patch_raster_header=lambda *a: 1,
+                      raster_to_kpsl=lambda r, k, o, j: 8), \
+             _patched(sending, send_file=boom):
+            jobs._process_job(self.job_id)
+        msg = jobs._jobs[self.job_id]["message"]
+        self.assertEqual(jobs._jobs[self.job_id]["status"], "error")
+        self.assertIn("未自动重试", msg)
+        self.assertIn("4096", msg)
+
+
+class LoggingSetupTests(unittest.TestCase):
+    """app 日志器必须真的能输出 INFO（uvicorn 的 root 是 WARNING 且无 handler）。"""
+
+    def setUp(self):
+        self.logger = logging.getLogger("app")
+        self._old_level = self.logger.level
+        self._old_prop = self.logger.propagate
+        self._old_handlers = list(self.logger.handlers)
+        self._old_cfg = config.LOG_LEVEL
+
+    def tearDown(self):
+        config.LOG_LEVEL = self._old_cfg
+        self.logger.handlers = self._old_handlers
+        self.logger.setLevel(self._old_level)
+        self.logger.propagate = self._old_prop
+
+    def test_info_reaches_a_handler(self):
+        self.logger.handlers = []
+        stream = io.StringIO()
+        logger = logging_setup.configure()
+        logger.handlers[0].stream = stream
+        logger.info("转换缓存命中：x.docx")
+        self.assertIn("转换缓存命中", stream.getvalue())
+        self.assertIn("[app]", stream.getvalue(), "日志要能看出是哪个模块打的")
+
+    def test_idempotent_no_duplicate_handlers(self):
+        self.logger.handlers = []
+        logging_setup.configure()
+        logging_setup.configure()
+        logging_setup.configure()
+        self.assertEqual(len(self.logger.handlers), 1, "重复初始化不能叠加 handler")
+        self.assertFalse(self.logger.propagate, "不能再往 root 传（会重复/丢失）")
+
+    def test_child_module_logger_inherits(self):
+        """子 logger（app.services.conversion 等）的 INFO 必须能落到 handler。"""
+        self.logger.handlers = []
+        stream = io.StringIO()
+        logging_setup.configure().handlers[0].stream = stream
+        logging.getLogger("app.services.conversion").info("转换缓存命中：x.docx")
+        logging.getLogger("app.services.ooxml").info("已摘掉 mso-fit-shape-to-text")
+        out = stream.getvalue()
+        self.assertIn("转换缓存命中", out)
+        self.assertIn("已摘掉", out)
+        self.assertIn("[app.services.conversion]", out)
+
+    def test_no_module_logs_via_root(self):
+        """静态门禁：app/ 下不得直接调 logging.info/warning/exception。
+
+        那种写法走 root logger——uvicorn 不给 root 挂 handler，消息直接消失。
+        必须用模块级 ``log = logging.getLogger(__name__)``。
+        """
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        bad = []
+        for dirpath, _dirs, files in os.walk(os.path.join(root, "app")):
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, root)
+                if rel == os.path.join("app", "logging_setup.py"):
+                    continue        # 它就是解释/实现这套机制的模块（文档里会引用 logging.info）
+                with open(path, encoding="utf-8") as f:
+                    for lineno, line in enumerate(f, 1):
+                        if line.strip().startswith("#"):
+                            continue
+                        if re.search(r"logging\.(info|warning|error|exception|debug)\(", line):
+                            bad.append("%s:%d" % (rel, lineno))
+        self.assertEqual(bad, [], "这些调用会走 root logger（无 handler），日志看不到")
+
+    def test_level_from_env(self):
+        config.LOG_LEVEL = "WARNING"
+        self.assertEqual(logging_setup.configure().level, logging.WARNING)
+        config.LOG_LEVEL = "debug"
+        self.assertEqual(logging_setup.configure().level, logging.DEBUG)
+        config.LOG_LEVEL = "不是级别"
+        self.assertEqual(logging_setup.configure().level, logging.INFO, "非法值退回 INFO")
+
+    def test_bad_level_falls_back(self):
+        self.assertEqual(logging_setup.level_from_env("INFO"), logging.INFO)
+        config.LOG_LEVEL = ""
+        self.assertEqual(logging_setup.configure().level, logging.INFO)
 
 
 class RasterToKpslTests(unittest.TestCase):
