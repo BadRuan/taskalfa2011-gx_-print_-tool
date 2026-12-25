@@ -19,15 +19,40 @@ from app.config import (
     DATA_DIR,
     FILTER,
     IMAGEABLE,
+    IMAGE_EXTENSIONS,
+    MAX_IMAGE_PIXELS,
+    OFFICE_EXTENSIONS,
     PAGES_RE,
     PAGE_MARGIN,
     PAPERS,
+    PDF_EXTENSIONS,
+    PS_EXTENSIONS,
     RASTER_DPI,
+    SUPPORTED_EXTENSIONS,
 )
 from app.errors import JobError
 
+# Pillow 解压炸弹护栏：必须在 Image.open 之前设，Pillow 在 open() 时就会检查。
+# 上限见 config.MAX_IMAGE_PIXELS（A3@600dpi 约 3400 万像素，留了近 6 倍余量）。
+if HAVE_PIL:
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
 
 # ---------------------------------------------------------------- conversion
+def check_extension(src: str) -> str:
+    """校验扩展名是否在白名单内，返回小写扩展名；不支持则抛 JobError（中文，走 400）。
+
+    以前没有任何白名单：非 PDF/PS/图片的任意扩展名都会交给 LibreOffice 解析，
+    既是「用户输入直达复杂解析器」的攻击面，也给不出准确的提示。
+    """
+    ext = os.path.splitext(src)[1].lower()
+    if not ext:
+        raise JobError("无法识别文件类型：请给文件名加上正确的扩展名（如 .pdf）")
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise JobError("不支持的文件格式：%s" % ext)
+    return ext
+
+
 def _run(cmd: list[str], timeout: float = 600) -> bytes:
     p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=timeout)
@@ -37,27 +62,49 @@ def _run(cmd: list[str], timeout: float = 600) -> bytes:
     return p.stdout
 
 
-def to_pdf(src: str, outdir: str) -> str:
-    """把任意输入文件转成 PDF（已是 PDF 直接透传）。"""
-    ext = os.path.splitext(src)[1].lower()
-    if ext == ".pdf":
-        return src
-    if ext in (".ps", ".eps"):
-        out = os.path.join(outdir, "conv.pdf")
-        _run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
-              "-sOutputFile=" + out, src])
-        return out
-    if ext in (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"):
-        if not HAVE_PIL:
-            raise RuntimeError("no pillow")
-        out = os.path.join(outdir, "conv.pdf")
+def _image_to_pdf(src: str, outdir: str) -> str:
+    """图片 → 多页 PDF（保留 EXIF 方向与多帧 GIF/TIFF）。
+
+    用户上传的是任意二进制，“扩展名是 .jpg”并不保证内容真是图。
+    以前 Image.open 没有任何异常包围，损坏文件会以未捕获异常上浮到路由层
+    的裸 except Exception，用户只看到「服务处理失败」；解压炸弹则会先把
+    内存吃干。这里把两类都转成中文 JobError（400），并给 PIL 设像素上限。
+    """
+    out = os.path.join(outdir, "conv.pdf")
+    try:
         img = Image.open(src)
         frames = [ImageOps.exif_transpose(f.copy()).convert("RGB")
                   for f in ImageSequence.Iterator(img)]
         if not frames:
             frames = [img.convert("RGB")]
         frames[0].save(out, save_all=True, append_images=frames[1:], resolution=300)
+    except Image.DecompressionBombError:
+        raise JobError("图片像素尺寸过大，请缩小后再上传") from None
+    except JobError:
+        raise
+    except Exception:
+        logging.exception("图片转 PDF 失败: %s", src)
+        raise JobError("图片文件已损坏或格式不受支持") from None
+    return out
+
+
+def to_pdf(src: str, outdir: str) -> str:
+    """把任意输入文件转成 PDF（已是 PDF 直接透传）。"""
+    ext = check_extension(src)
+    if ext in PDF_EXTENSIONS:
+        return src
+    if ext in PS_EXTENSIONS:
+        out = os.path.join(outdir, "conv.pdf")
+        _run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+              "-sOutputFile=" + out, src])
         return out
+    if ext in IMAGE_EXTENSIONS:
+        if not HAVE_PIL:
+            raise JobError("图片转换组件缺失，暂不支持打印图片")
+        return _image_to_pdf(src, outdir)
+    if ext not in OFFICE_EXTENSIONS:
+        # 白名单已拦，这里是纵向防御（将来新增常量忘了归类也不会掉进 LO 分支）
+        raise JobError("不支持的文件格式：%s" % ext)
     out = os.path.join(outdir, "conv.pdf")
     prof = "file://" + os.path.join(DATA_DIR, ".lo")
     try:
@@ -274,7 +321,11 @@ def patch_raster_header(raster: str, duplex: bool, tumble: bool) -> int:
             width = struct.unpack("<I", bytes(data[pos + 372:pos + 376]))[0]
             height = struct.unpack("<I", bytes(data[pos + 376:pos + 380]))[0]
             bpl = struct.unpack("<I", bytes(data[pos + 392:pos + 396]))[0]
-            if bpl <= 0 or height <= 0 or width > 200000 or bpl > 400000:
+            # 合理性校验：不匹配就 break，避免把无关字节当页头改写。
+            # 上限取自实际链路：A3@600dpi 8bpc 灰度 ≈ cupsWidth 9638、bytesPerLine 9638，
+            # 原先 200000/400000 给了 20~40 倍余量，形同虚设；收紧到 4 倍仍留足冗余，
+            # 又能让真正错位的数据（如把位图当页头）尽早停下。
+            if bpl <= 0 or height <= 0 or width > 40000 or bpl > 40000:
                 break
             data[pos + 272:pos + 276] = struct.pack("<I", 1 if duplex else 0)
             data[pos + 368:pos + 372] = struct.pack("<I", 1 if (duplex and tumble) else 0)

@@ -21,21 +21,41 @@ from app.services import conversion, db, sending
 log = logging.getLogger(__name__)
 
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
-os.makedirs(JOBS_DIR, exist_ok=True)
 
 _lock = threading.RLock()
 _jobs: dict[str, dict[str, Any]] = {}
 _queue: list[str] = []
+_storage_ready = False
 
-# 模块加载时初始化 SQLite 并从 DB 恢复作业记录
-db.init_db()
-for _j in db.load_all_jobs():
-    if _j.get("status") in ("pending", "printing"):
-        _j["status"] = "error"
-        _j["message"] = "服务重启，任务已中断"
-        db.update_job(_j["id"], status="error", message=_j["message"])
-    _jobs[_j["id"]] = _j
-log.info("jobs: 从 SQLite 恢复 %d 条作业记录", len(_jobs))
+
+def ensure_dirs() -> None:
+    """确保作业目录存在（幂等）。每次写入前调一次，不依赖模块导入时机。"""
+    os.makedirs(JOBS_DIR, exist_ok=True)
+
+
+def init_storage() -> None:
+    """初始化存储并从 SQLite 恢复作业记录（幂等，可重复调用）。
+
+    旧实现在**模块导入时**就跑建目录 + init_db + load_all_jobs。后果是任何
+    “只想 import 一个纯函数”的使用方（单测、代码索引工具、一次性脚本）都
+    要求 DATA_DIR 可写，否则 import 就 PermissionError。现在改为由应用启动
+    流程（app.main.lifespan）显式调用；未调用时写入路径自己 ensure_dirs，
+    行为不变。
+    """
+    global _storage_ready
+    with _lock:
+        if _storage_ready:
+            return
+        ensure_dirs()
+        db.init_db()
+        for job in db.load_all_jobs():
+            if job.get("status") in ("pending", "printing"):
+                job["status"] = "error"
+                job["message"] = "服务重启，任务已中断"
+                db.update_job(job["id"], status="error", message=job["message"])
+            _jobs[job["id"]] = job
+        _storage_ready = True
+    log.info("jobs: 从 SQLite 恢复 %d 条作业记录", len(_jobs))
 
 
 def fmt_ts(ts: float | None) -> str:
@@ -133,9 +153,13 @@ def _worker() -> None:
                 raise JobError("页面渲染失败，请稍后重试")
 
             try:
-                conversion.patch_raster_header(
+                patched = conversion.patch_raster_header(
                     raster, opts.get("duplex") in ("long", "short"),
                     opts.get("duplex") == "short")
+                # 页头修正失败不会报错，只会静默产出单面/错位的纸；用“改了几页”
+                # 与预期页数对账，几何/双面出问题时至少能在日志里看到信号。
+                if patched == 0:
+                    log.warning("patch_raster_header 未定位到任何页头 (job=%s)", job_id)
             except Exception:
                 traceback.print_exc()
 
@@ -273,16 +297,27 @@ def job_view(job: dict) -> dict:
     return out
 
 
-def list_jobs(limit: int | None = None) -> list[dict[str, Any]]:
-    """按创建时间倒序返回作业列表（可截断），供 /api/state、/api/jobs 查询。
+def list_jobs(limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+    """按创建时间倒序返回作业列表（可截断/分页），供 /api/state、/api/jobs 查询。
 
-    ``limit`` 为 ``None`` 时返回全部（``[:None]`` 即不截断）。
+    ``limit`` 为 ``None`` 时返回全部（``[:None]`` 即不截断）；``offset`` 用于分页。
+    数据源是内存索引 _jobs（启动时从 SQLite 全量载入），排序在内存完成，
+    因此分页不会反复查库。
     """
     with _lock:
         ordered = sorted(
             _jobs.values(), key=lambda j: j.get("created_ts", 0), reverse=True
         )
-    return ordered[:limit]
+    start = max(0, offset)
+    if limit is None:
+        return ordered[start:]
+    return ordered[start:start + max(0, limit)]
+
+
+def count_jobs() -> int:
+    """作业总条数（分页时给前端算“共 N 条”）。"""
+    with _lock:
+        return len(_jobs)
 
 
 def submit_print(
@@ -353,7 +388,10 @@ def submit_print(
             if isinstance(pp, dict):
                 per_page = pp
         except Exception:
-            pass
+            # 不中断打印（回退全局几何参数），但必须留痕：meta 损坏会让用户看到
+            # 「打印结果与预览不一致」却无从排查，静默吞掉等于丢证据。
+            log.warning("预览 meta 解析失败 token=%s，几何参数回退默认值",
+                        token, exc_info=True)
         name = name or "打印预览.pdf"
     job = {
         "id": job_id or uuid.uuid4().hex[:8],

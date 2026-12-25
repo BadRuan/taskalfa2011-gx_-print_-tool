@@ -7,18 +7,43 @@
 
 ### Added
 
+- 上传扩展名白名单：`config.SUPPORTED_EXTENSIONS` 收拢 PDF / PS / Office / 图片四类，非白名单文件在进 ghostscript 或 LibreOffice 之前即返回 400 中文提示（`conversion.check_extension`）；不再把任意扩展名交给复杂解析器。
+- Pillow 解压炸弹护栏：`config.MAX_IMAGE_PIXELS`（2 亿像素）在 `Image.open` 前生效，超大图片返回 400 而非把内存吃完。
+- `/api/jobs` 支持可选分页：`?limit=&offset=`（`limit` 上限 1000），分页时额外返回 `total`/`limit`/`offset`；**不传 `limit` 时行为与旧版完全一致**（全量、无 `total` 键）。
+- `requirements.txt`：Python 依赖从 Dockerfile 单行 `pip install` 抽出来并加上版本区间（`>=` 当前实测版、`<` 下一主版本），镜像重建不再无约束拉新版本。
+- 测试：扩展名白名单 5 项、损坏图片 2 项、日志解析 3 项、分页 2 项，共 12 条新回归用例。
+
+### Changed
+
+- **容器内监听端口改为固定常量**：`config.WEB_PORT` 移除，改为 `config.APP_PORT = 8080`（不读环境变量）。`WEB_PORT` 今后**仅**表示 compose 的宿主发布端口。此前两者同名，若把它补进 compose 的 `environment:` 会让 HEALTHCHECK 探错端口，容器永久 `unhealthy`。
+- Dockerfile 的 HEALTHCHECK 直接探 `127.0.0.1:8080`，不再读环境变量。
+- 存储初始化从模块导入期移到应用启动期：新增 `jobs.init_storage()`，由 `app.main.lifespan` 显式调用；`preview.ensure_dirs()` 同理按需建目录。导入 `app.services.*` 不再要求 `DATA_DIR` 可写。
+- 访问日志降噪改为匹配渲染后的日志文本（`parse_access_line`）、不再依赖 `record.args` 下标，uvicorn 升级不会让它静默失效；无法解析的消息一律放行。
+- `patch_raster_header` 的页头合理性上限从 200000/400000 收紧到 40000（实际链路 A3@600dpi 约 9638），并让 `jobs` 侧检查“改到几页”以在页头错位时留下日志。
+- `docker-compose.yml` 的 `build` 由写死绝对路径改为相对 `context`（`..` / `../print_vue`），换机器/换用户名不再失效；`PRINTER_IP`/`PRINTER_PORT`/`DATA_HOST_DIR` 支持环境变量覆盖。
+
+### Fixed
+
+- 损坏图片不再以未捕获异常上浮成 500：`to_pdf` 的图片分支包 `JobError`，用户看到「图片文件已损坏或格式不受支持」而非「服务处理失败」。
+- 预览 `meta.json` 解析失败时只回退几何参数、不再静默 `pass`：现在记 `warning` 并带堆栈，避免「打印与预览不一致」却无从排查。
+- `experiments/offline_e2e.py` 修正端口语义：原先传 `-e WEB_PORT=18099` 但镜像 entrypoint 写死 8080，探测端口与实际不符；现统一用 `APP_PORT`。
+
+### 历史待发布（v2.0.2 之后累积，本次一并纳入）
+
+#### Added
+
 - 接受前端上报的终端公网 IP：`reported_ip` 校验表单 `client_ip` 字段（仅接受合法 IPv4/IPv6，超长直接视为非法），非法或缺失时回退服务端来源 IP（XFF 首跳 / 直连）；打印、预览、测试三个端点均已接入。
 - 上传即建档：预览提交时登记一条「未打印」记录，后续打印就地流转（不重复建档），文件签名一致时复用同一条，历史中一个文件一条。
 - 逐页渲染设置：`per_page` 随预览 token 透传至打印渲染，单页旋转/缩放/适应纸张与屏幕预览几何一致（所见即所打）。
 - `KEEP_DAYS` 支持环境变量配置（默认 30 天）。
 
-### Changed
+#### Changed
 
 - 历史记录长期保留；仅按文件年龄回收作业目录中的原始上传文件，不再删除数据库记录。
 - 状态展示归一化：「已发送」改为「已打印」，新增「未打印」；历史记录读取时兼容旧文案。
 - 纸张展示列只输出纸张（不再拼接精度）。
 
-### Fixed
+#### Fixed
 
 - 作业过期只返回待回收 ID，不在查询阶段删除记录；`finished_ts` 缺失时回退 `created_ts` 计龄。
 - 记录复用判断与字段更新置于同一把锁内，避免并发预览的半更新。

@@ -25,7 +25,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = "taskalfa-print:latest"
 E2E_NAME = "talfa-e2e"
 LISTEN_PORT = 1901          # 假打印机端口
-WEB_PORT = 18099            # e2e 服务端口（避开生产的 8080）
+# uvicorn 监听端口固定在镜像里（entrypoint --port 8080，与 config.APP_PORT 一致），
+# 不再通过 WEB_PORT 注入——那样只会改宿主映射，探测端口对不上。
+APP_PORT = 8080
 
 # ----------------------------------------------------------------金标准
 def load_golden_header():
@@ -244,13 +246,12 @@ def main():
     sh(["podman", "run", "-d", "--name", E2E_NAME, "--network=host",
         "-e", "PRINTER_IP=127.0.0.1",
         "-e", "PRINTER_PORT=%d" % LISTEN_PORT,
-        "-e", "WEB_PORT=%d" % WEB_PORT,
         "-e", "TZ=Asia/Shanghai",
         IMAGE])
 
     try:
-        wait_health(WEB_PORT)
-        print("e2e 服务健康检查通过 (:%d)" % WEB_PORT)
+        wait_health(APP_PORT)
+        print("e2e 服务健康检查通过 (:%d)" % APP_PORT)
 
         # 容器内跑全量单测（gs/pdfinfo/libreoffice 都在，skip 会真正执行）
         p = subprocess.run("tar -C %s --exclude=__pycache__ -cf - tests" % ROOT,
@@ -267,7 +268,7 @@ def main():
         # 容器内造文件 + 上传 + 轮询
         rc, out = sh(["podman", "exec", "-i", E2E_NAME, "python3", "-"],
                      check=False,
-                     input_bytes=INNER.replace("__PORT__", str(WEB_PORT)).encode())
+                     input_bytes=INNER.replace("__PORT__", str(APP_PORT)).encode())
         print(out)
         if rc != 0 or "INNER_OK" not in out:
             raise SystemExit("容器内 E2E 脚本失败 (rc=%d)" % rc)

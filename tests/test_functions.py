@@ -393,6 +393,58 @@ class ToPdfTests(unittest.TestCase):
             self.assertEqual(conversion.to_pdf(src, td), src)
 
 
+class ExtensionWhitelistTests(unittest.TestCase):
+    """P0-3 回归：非白名单扩展名必须在进转换器之前被拦下（400 中文）。"""
+
+    def test_rejects_non_whitelisted(self):
+        for name in ("evil.exe", "archive.zip", "shell.sh", "payload.js"):
+            with self.assertRaises(JobError) as cm:
+                conversion.check_extension(name)
+            self.assertIn("不支持的文件格式", str(cm.exception))
+
+    def test_rejects_missing_extension(self):
+        with self.assertRaises(JobError) as cm:
+            conversion.check_extension("README")
+        self.assertIn("无法识别文件类型", str(cm.exception))
+
+    def test_accepts_whitelisted_and_normalizes_case(self):
+        for name in ("a.pdf", "b.PDF", "c.docx", "d.jpg", "e.png", "f.ps"):
+            self.assertEqual(conversion.check_extension(name),
+                             os.path.splitext(name)[1].lower())
+
+    def test_to_pdf_rejects_before_invoking_converter(self):
+        # 关键断言：文件根本不应该被交给 libreoffice/gs。tempdir 里无产物即可。
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "a.zip")
+            with open(src, "wb") as f:
+                f.write(b"PK\x03\x04")
+            with self.assertRaises(JobError) as cm:
+                conversion.to_pdf(src, td)
+            self.assertIn("不支持的文件格式", str(cm.exception))
+            self.assertEqual(os.listdir(td), ["a.zip"])   # 未生成任何 PDF
+
+
+class BrokenImageTests(unittest.TestCase):
+    """P0-2 回归：损坏图片 → 中文 JobError（400），不是未捕获异常 → 500。"""
+
+    @unittest.skipUnless(conversion.HAVE_PIL, "未安装 Pillow")
+    def test_corrupt_image_raises_joberror(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "broken.jpg")
+            with open(src, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0 not really a jpeg")
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(JobError) as cm:
+                    conversion.to_pdf(src, td)
+            self.assertIn("图片文件已损坏", str(cm.exception))
+
+    @unittest.skipUnless(conversion.HAVE_PIL, "未安装 Pillow")
+    def test_image_pixel_cap_is_installed(self):
+        from PIL import Image as _Image
+        from app.config import MAX_IMAGE_PIXELS
+        self.assertEqual(_Image.MAX_IMAGE_PIXELS, MAX_IMAGE_PIXELS)
+
+
 class PagesTests(unittest.TestCase):
     def test_parse_valid(self):
         self.assertEqual(conversion.parse_pages("1-4"), (1, 4))

@@ -4,6 +4,7 @@
 宿主 python3 缺 fastapi/starlette/httpx2 → 整类跳过；.venv 提供 web 栈时全跑。
 """
 import json
+import logging
 import os
 import socket
 import tempfile
@@ -18,7 +19,7 @@ try:
     import tests.test_functions as tf          # 复用 MultipartTests._body；不把 TestCase 绑进本模块
     from app import deps
     from app.config import MAX_POST_CONCURRENCY
-    from app.main import PollNoiseFilter, create_app, should_suppress
+    from app.main import PollNoiseFilter, create_app, parse_access_line, should_suppress
     from app.schemas import job_wire
     from app.services import jobs, printer
     from app.services import preview as preview_service
@@ -272,6 +273,34 @@ class HttpSmokeTests(unittest.TestCase):
                       "finished_text", "paper_text", "size_text"):
             self.assertIn(field, head)
 
+    def test_api_jobs_pagination(self):
+        """P1-5 回归：limit/offset 分页，且不传 limit 时保持全量旧行为。"""
+        base = len(jobs.list_jobs())
+        r = self.client.get("/api/jobs?limit=1")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(len(body["jobs"]), min(1, base))
+        self.assertEqual(body["total"], base)
+        self.assertEqual(body["limit"], 1)
+        self.assertEqual(body["offset"], 0)
+
+        # 第一页与第二页不能重叠
+        r1 = self.client.get("/api/jobs?limit=2&offset=0").json()["jobs"]
+        r2 = self.client.get("/api/jobs?limit=2&offset=2").json()["jobs"]
+        ids1 = {j["id"] for j in r1}
+        ids2 = {j["id"] for j in r2}
+        self.assertFalse(ids1 & ids2)
+
+        # 不传 limit：全量，且不带 total 键（向后兼容）
+        full = self.client.get("/api/jobs").json()
+        self.assertNotIn("total", full)
+        self.assertEqual(len(full["jobs"]), base)
+
+    def test_api_jobs_rejects_bad_pagination(self):
+        self.assertEqual(self.client.get("/api/jobs?limit=0").status_code, 422)
+        self.assertEqual(self.client.get("/api/jobs?limit=5000").status_code, 422)
+        self.assertEqual(self.client.get("/api/jobs?offset=-1").status_code, 422)
+
     def test_print_token_legacy_meta_falls_back_to_fields(self):
         token = "fedcba0987654321"
         self._fake_preview(token, {"name": "旧预览.pdf", "size": 5})
@@ -308,8 +337,31 @@ class LogMessageTests(unittest.TestCase):
         self.assertFalse(should_suppress("/api/print", 200))
 
     def test_filter_uses_helper(self):
+        """P1-2 回归：过滤器基于**渲染后的消息**判定，不依赖 args 下标。"""
         filt = PollNoiseFilter("uvicorn.access")
-        rec_ok = type("R", (), {"args": ("h", "m", "/api/state?x=1", "p", 200, 5)})()
-        rec_err = type("R", (), {"args": ("h", "m", "/api/health", "p", 500, 5)})()
-        self.assertFalse(filt.filter(rec_ok))
-        self.assertTrue(filt.filter(rec_err))
+
+        def rec(method: str, path: str, code: int) -> logging.LogRecord:
+            r = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 0,
+                                  '%s - "%s %s HTTP/%s" %d',
+                                  ("127.0.0.1:5000", method, path, "1.1", code), None)
+            return r
+
+        self.assertFalse(filt.filter(rec("GET", "/api/state?x=1", 200)))
+        self.assertFalse(filt.filter(rec("GET", "/api/health", 200)))
+        self.assertTrue(filt.filter(rec("GET", "/api/health", 500)))
+        self.assertTrue(filt.filter(rec("POST", "/api/print", 200)))
+        self.assertTrue(filt.filter(rec("GET", "/api/jobs", 200)))
+
+    def test_parse_access_line(self):
+        self.assertEqual(
+            parse_access_line('1.2.3.4:5 - "GET /api/state?t=1 HTTP/1.1" 200'),
+            ("/api/state", 200),
+        )
+        self.assertIsNone(parse_access_line("Application startup complete."))
+
+    def test_filter_passes_through_unparseable(self):
+        """无法解析的消息一律放行，不能吞掉真实日志。"""
+        filt = PollNoiseFilter("uvicorn.access")
+        rec = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 0,
+                                "Started server process [%d]", (123,), None)
+        self.assertTrue(filt.filter(rec))

@@ -188,14 +188,30 @@ def update_job(job_id: str, **fields: Any) -> None:
         conn.close()
 
 
-def load_all_jobs() -> list[dict[str, Any]]:
-    """按创建时间倒序返回全部作业。"""
+def load_all_jobs(limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+    """按创建时间倒序返回作业；可选分页。
+
+    历史记录是长期保留的（只回收文件、不删行），所以“全量返回”会随时间
+    线性变慢。这里在 SQL 层支持 LIMIT/OFFSET，调用方不传就是旧行为。
+    """
+    sql = "SELECT * FROM jobs ORDER BY created_ts DESC"
+    params: list[Any] = []
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params = [max(0, int(limit)), max(0, int(offset))]
     conn = _conn()
     try:
-        rows = conn.execute(
-            "SELECT * FROM jobs ORDER BY created_ts DESC"
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
         return [_row_to_dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def count_jobs() -> int:
+    """作业总条数（分页时给前端算“共 N 条”）。"""
+    conn = _conn()
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
     finally:
         conn.close()
 
