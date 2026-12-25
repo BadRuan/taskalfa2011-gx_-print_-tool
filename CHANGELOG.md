@@ -14,12 +14,20 @@
 - 测试：扩展名白名单 5 项、损坏图片 2 项、日志解析 3 项、分页 2 项，共 12 条新回归用例。
 - 回归测试：预览建档 → 带 `job_id` 打印「一个文件一条记录」（`submit_print` 函数级 + `POST /api/print` 接口级各一条），防止「预览留的未打印记录 + 打印新建记录」双记录回归。
 - `per_page` 落库（`jobs.per_page`，JSON 文本）：此前逐页旋转/缩放只存在于内存与预览 `meta.json`，重启后从 SQLite 恢复的记录没有这项设置。
+- **来源 IP 改为客户端在局域网里的真实地址**：`deps.client_ip` 从「XFF 首跳」改为取**最后一跳**（nginx 用 `$remote_addr` 覆盖写入，旧版 nginx 的追加式也成立），客户端自带的首跳一律不采信（此前随手带一个 `X-Forwarded-For: 1.2.3.4` 就能伪造历史记录里的来源）；不再接收前端上报的 `client_ip` 表单字段（字段仍被忽略，旧前端兼容）。非 IP 的直连 host（TestClient/unix socket）记为 `-`，不再把 `"testclient"` 这类字符串写进库。
 - 错误响应体新增机器可读 `code` 字段：`{"error": "中文说明", "code": "preview_expired"}`。客户端不再靠中文文案分支（文案一改就静默失效）。已登记：`bad_request` / `payload_too_large` / `preview_invalid` / `preview_expired` / `record_not_found` / `record_conflict` / `not_found` / `busy` / `internal_error`，清单见 `app/errors.py` 表头。
 - 测试：老库补列迁移、`per_page` 往返读写、错误码 6 种、token 打印后的上传清理，共 5 条新回归用例。
 - 公文常用字体随镜像安装：`fonts/` 目录 11 款（方正小标宋/大标宋/仿宋_GBK/黑体_GBK/楷体_GBK/隶二/启体、仿宋_GB2312、楷体_GB2312、华文中宋）COPY 进 `/usr/share/fonts/ziti`，构建期 `fc-cache`；docx 引用的真名（含中文名）直接命中，转换出的 PDF 按真名嵌入字体（pdffonts 验证）。
 - `fonts/69-ziti.conf` fontconfig 别名：宋体/SimSun/新宋体 → Noto Serif CJK SC（新增安装 `google-noto-serif-cjk-fonts`），黑体/SimHei → 方正黑体，楷体/KaiTi/华文楷体 → 楷体_GB2312，仿宋/FangSong/华文仿宋 → 仿宋_GB2312，微软雅黑/等线 → Noto Sans CJK SC，隶书 → 方正隶二；此前这些名字全部被 LibreOffice 静默替换成 Noto Sans，公文版式失真。
 - LibreOffice 启动预热 `conversion.prewarm_libreoffice()`：lifespan 后台线程用最小 docx 跑一次真实转换，把冷启动踩热（实测冷 4.3s vs 热 1.0s）；幂等、无 LO 环境秒回、失败只记日志。
 - 测试：预览批量分组/批量与逐页字节一致/per_page 分段、LO 预热幂等、字体 conf 静态检查与 Dockerfile 字体安装防回归，共 8 条新用例。
+- 预览 PNG 并行切段渲染：同一段内 effective 参数相同的连续页先合并为一次 gs 调用，再把总页数按 CPU 均分成 2–4 段并行渲染（`preview._split_for_parallel` / `_render_runs`，配全局 gs 并发槽，防止多个上传叠加成十几个 gs 进程）。实测 12 页 300dpi 彩色扫描件 **2.83s → 1.02s**，12 页矢量文档 259ms → 119ms；端到端 `POST /api/preview`（11.5MB、13 页扫描件，含上传）1.2s。3 页以内的短文档不切段（多起一个 gs 进程的解析开销大于并行收益）。
+- 新增 `POST /api/preview/<token>/settings`：**就地重渲染**，不重传文件。JSON 载荷 `paper` / `fit_to_page`(或 `fit`) / `pages` / `rotate` / `scale` / `per_page` / `job_id`；服务端读 token 目录下已转换好的 `job.pdf` + `meta.json`，只重画 effective 参数真正变化的页。实测扫描件单独转一页 **0.28s**（端到端含网络 0.30–0.35s；旧路径要把整份 11.5MB 文件重传 + 重转 + 重画 12 页，约 3s 起）。token 过期 → 404 `preview_expired`；起始页超界 → 400（与打印链路 `resolve_pages` 同义）。
+- `meta.json` 新增 `count`（总页数，就地重渲染算范围时不再重跑 pdfinfo）与 `rev`（修订号，诊断用）；老 meta 缺 `count` 时回退读一次 PDF 页数，向后兼容。
+- 预览图片 URL 带**逐页**版本号 `?v=<该页文件 mtime_ns>`：重画过的页换 URL（全站 `cache-control: no-store`，URL 不变的话浏览器会一直显示旧图），没重画的页 URL 保持不变，浏览器不会为它们重新发请求。
+- `preview_payload()` 统一两条路径的响应构造，响应体补齐 `rotate` / `per_page` 回显字段。
+- `jobs.update_preview_record()`：就地重渲染后把 `paper`/`fit`/`rotate`/`pages`/`per_page` 同步到那条「未打印/出错」记录（历史页不会一直显示最早的参数），已流转的记录绝不修改。
+- 测试：就地重渲染（只重画变化页 / 缺图补画 / 范围变化 / 参数未变不起 gs / 过期 / meta 损坏 / 起始页超界）、逐页聚合、并行切段覆盖、`merge_settings` 归一、记录同步与状态不可改写，以及新端点的 200/404/400，共 23 条新用例（含并行分支、渲染失败清理、非法 pages 类型、来源 IP 取最后一跳）。
 
 ### Changed
 
@@ -37,6 +45,14 @@
 - `docker-compose.yml` 的 `build` 由写死绝对路径改为相对 `context`（`..` / `../print_vue`），换机器/换用户名不再失效；`PRINTER_IP`/`PRINTER_PORT`/`DATA_HOST_DIR` 支持环境变量覆盖。
 
 ### Fixed
+
+- 就地重渲染的 `meta.json` 改为**原子写**（临时文件 + `os.replace`）：进程中断时不会留下半份 JSON，否则该预览会直接变成「已过期」。
+- 批量渲染的临时文件（`b<起始页>_<序号>.png`）改为 `finally` 清理：gs 失败或改名缺文件时不再残留，避免下次同名起始页渲染把陈旧图当成新产物。
+- 预览目录清理时顺带回收该 token 的渲染锁，长期运行不再让锁表只增不减。
+- 设置接口的 `pages` 非法类型（数组/数字/布尔）改为 400：此前 `coerce_range` 对非字符串静默返回 None（等于把用户拼错的页码当成「全部页」重画），而记录同步又用原始值调 `parse_pages` 直接 `AttributeError` → 渲染已落盘却给客户端一个裸 500。
+- 设置接口的记录同步改用渲染时**归一/夹取后**的范围（`1-999` 在 5 页文档上记 `1-5`，不再是原始输入），且整段构造 + 写入都包进 try（与注释承诺一致，失败只记 warning）。
+- 设置接口补齐 POST 闸门与体积双层校验：挂 `deps.post_slot`（与其它三个 POST 端点一致），请求体按流累计 64KB 上限（chunked 也能挡住，不再只信 `Content-Length`）。
+- 单页预览渲染也走「临时名 + `os.replace`」：此前 gs 中途失败会留下半截 PNG，而它 `isfile` 为真、mtime 已变，缺图补画逻辑永远修不了 → 之后一直显示破图。
 
 - **预览失败不再残留幽灵「未打印」记录**：并行化后渲染失败时建档线程已落盘（用户拿到 400 且不知道 job_id，历史里永久多一条、重试再建一条）；现 `jobs.discard_preview_record` 在渲染失败后回滚仍为 unprinted 的行 + 作业目录 + 内存索引，已流转 pending/printing/done 的记录不碰。
 - 批量渲染改名缺文件时抛中文 `JobError`（400）而非裸 `FileNotFoundError`（500）：gs 若改变 `%d` 编号语义，`pages=3-6` 类请求不会变成无提示的服务端错误。

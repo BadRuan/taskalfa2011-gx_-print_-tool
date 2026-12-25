@@ -550,6 +550,27 @@ def discard_preview_record(job_id: str) -> None:
     shutil.rmtree(os.path.join(JOBS_DIR, job_id), ignore_errors=True)
 
 
+def update_preview_record(job_id: str, patch: dict[str, Any]) -> None:
+    """同步就地重渲染后的几何参数到「未打印/出错」记录（不动状态、不建新记录）。
+
+    预览阶段就会建档，用户在预览里转页/改纸张后如果不同步，历史页会一直显示
+    最早的参数（看着像没生效）。已流转的记录绝不修改：它们已进队列/已出纸，
+    此时改参数会与「实际打出去的东西」不一致。
+    """
+    if not job_id or not patch:
+        return
+    allowed = ("paper", "fit", "rotate", "pages", "per_page")
+    fields = {key: value for key, value in patch.items() if key in allowed}
+    if not fields:
+        return
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None or job.get("status") not in ("unprinted", "error"):
+            return
+        job.update(fields)
+        _save(job)
+
+
 def submit_test(ip: str) -> dict[str, Any]:
     """生成测试页作业并排入队列，返回作业（旧 ``_handle_test`` 语义平移）。
 

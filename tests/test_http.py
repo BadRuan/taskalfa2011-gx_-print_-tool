@@ -6,6 +6,7 @@
 import json
 import logging
 import os
+import shutil
 import socket
 import tempfile
 import threading
@@ -193,6 +194,28 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("页码范围不合法", r.text)
 
+    def test_job_source_ip_is_lan_address_from_xff(self):
+        """历史记录里的来源 IP = nginx 写入的局域网地址；伪造首跳/表单字段都不采信。"""
+        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        tmp.write(b"%PDF-1.4\n%%EOF")
+        tmp.close()
+        orig = jobs.make_test_pdf
+        jobs.make_test_pdf = lambda: tmp.name
+        try:
+            raw, ctype = tf.MultipartTests._body(
+                {"client_ip": "8.8.8.8", "pad": "1"}, {})
+            r = self.client.post(
+                "/api/test", content=raw,
+                headers={"Content-Type": ctype,
+                         "X-Forwarded-For": "8.8.8.8, 192.168.1.9",
+                         "X-Real-IP": "9.9.9.9"},
+            )
+        finally:
+            jobs.make_test_pdf = orig
+            os.unlink(tmp.name)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["job"]["client_ip"], "192.168.1.9")
+
     def test_print_bad_copies_400(self):
         for bad in ("abc", "0", "150"):
             with self.subTest(copies=bad):
@@ -256,6 +279,69 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(r.content, payload)
         # 全站中间件仍然强制 no-store（不被 FileResponse 的缓存头覆盖成矛盾状态）
         self.assertEqual(r.headers.get("cache-control"), "no-store")
+
+    def test_preview_settings_updates_unprinted_record(self):
+        """就地重渲染后，未打印记录的几何参数跟着改（历史页不能显示旧设置）。"""
+        token = "feedface12345678"
+        view = jobs.submit_preview_job(
+            {"paper": "A4", "fit": "1"}, [("a.pdf", b"%PDF-1.4 x")], "127.0.0.1")
+        self.addCleanup(tf._delete_db_jobs, view["job_id"])
+        self.addCleanup(lambda: jobs._jobs.pop(view["job_id"], None))
+        payload = {"ok": True, "token": token, "pages": 1, "rendered": 1,
+                   "truncated": False, "range": [1, 1], "paper": "A4",
+                   "fit": True, "paper_pt": [595, 842], "content_pt": [571, 822],
+                   "margin_pt": [12, 10], "images": [], "rev": 2}
+        original = preview_service.apply_settings
+        preview_service.apply_settings = lambda _token, _settings: dict(payload)
+        try:
+            r = self.client.post("/api/preview/%s/settings" % token, json={
+                "rotate": 90, "per_page": {"1": {"rotate": 90}},
+                "job_id": view["job_id"]})
+        finally:
+            preview_service.apply_settings = original
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["rev"], 2)
+        self.assertEqual(body["job_id"], view["job_id"])
+        with jobs._lock:
+            record = jobs._jobs[view["job_id"]]
+            self.assertEqual(record["rotate"], 90)
+            self.assertEqual(record["per_page"], {"1": {"rotate": 90}})
+
+    def test_preview_settings_expired_returns_404_code(self):
+        r = self.client.post("/api/preview/deadbeefdeadbeef/settings",
+                             json={"rotate": 90})
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "preview_expired")
+
+    def test_preview_settings_rejects_bad_pages_type(self):
+        """pages 类型/形状非法必须 400：否则渲染完再抛 500，或用静默「全部页」骗用户。"""
+        token = "feedface1234567a"
+        tf._fake_preview(token, count=3)
+        self.addCleanup(shutil.rmtree,
+                        os.path.join(str(preview_service.PREVIEW_DIR), token),
+                        True)
+        for bad in ([2, 1], 5, True):
+            r = self.client.post("/api/preview/%s/settings" % token,
+                                 json={"pages": bad})
+            self.assertEqual(r.status_code, 400, (bad, r.text))
+            self.assertEqual(r.json()["code"], "bad_request", bad)
+
+    def test_preview_settings_body_too_large(self):
+        r = self.client.post("/api/preview/feedface1234567b/settings",
+                             content=b"{" + b" " * 70000,
+                             headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 413, r.text)
+        self.assertEqual(r.json()["code"], "payload_too_large")
+
+    def test_preview_settings_bad_token_and_body(self):
+        r = self.client.post("/api/preview/not-a-token/settings", json={"rotate": 90})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json()["code"], "preview_invalid")
+        r = self.client.post("/api/preview/feedface12345679/settings",
+                             content=b"{oops", headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json()["code"], "bad_request")
 
     def test_preview_page_rejects_hidden_and_non_png(self):
         token = "cafebabe87654321"

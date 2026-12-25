@@ -10,7 +10,7 @@
 | `bad_request`       | 400  | 参数/格式校验失败               | 展示 `error`               |
 | `payload_too_large` | 413  | 请求体超过 300 MB               | 提示换小文件               |
 | `preview_invalid`   | 400  | 预览 token 格式不合法           | 重新上传                   |
-| `preview_expired`   | 400  | 预览 token 已超过保留期         | 重新生成预览（文件还在手边）|
+| `preview_expired`   | 400/404 | 预览 token 已超过保留期      | 重新生成预览（文件还在手边）|
 | `record_not_found`  | 400  | `job_id` 指向的记录已被清理     | 重新上传                   |
 | `record_conflict`   | 400  | 记录已提交/已完成，拒绝重复打印 | 刷新历史，不要重试         |
 """

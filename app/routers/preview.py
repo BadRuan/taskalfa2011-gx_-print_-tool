@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""/api/preview 预览生成（POST）与页面 PNG 读取（GET）路由。"""
+"""/api/preview 预览生成（POST）、就地重渲染（POST .../settings）与页面 PNG 读取（GET）路由。"""
 import asyncio
 import json
 import logging
@@ -14,46 +14,21 @@ from starlette.responses import FileResponse, JSONResponse, Response
 
 from app import deps
 from app.config import PAPERS
-from app.errors import JobError
+from app.errors import JobError, PayloadTooLarge, PreviewExpired, PreviewInvalid
 from app.services import conversion, jobs, preview
 
 router = APIRouter()
 
 _PREVIEW_INTERNAL = "预览生成失败，请稍后重试"
 _NOT_FOUND = {"error": "预览不存在"}
+# 设置请求只有几十个字段的 JSON，不该出现大体积请求体（防护性与上传同源：
+# 直连后端时 Content-Length 仍要挡一道）。
+_SETTINGS_BODY_LIMIT = 64 * 1024
 
 
 def _parse_per_page(raw: str | None) -> dict[str, dict[str, Any]]:
-    """解析 JSON 逐页设置；页码/rotate/scale 非法则丢弃该项，不报错。
-
-    只接受对象形式，键为 1-based 页码字符串，值为 {rotate, scale, fit_to_page}
-    的子集；每个字段单独校验，整项无有效字段时忽略。
-    """
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for key, value in data.items():
-        if not isinstance(key, str) or not key.strip().isdigit():
-            continue
-        page = int(key.strip())
-        if page < 1 or not isinstance(value, dict):
-            continue
-        entry: dict[str, Any] = {}
-        if "rotate" in value and conversion.valid_rotate(value["rotate"]):
-            entry["rotate"] = conversion.coerce_rotate(value["rotate"])
-        if "scale" in value and conversion.valid_scale(value["scale"]):
-            entry["scale"] = conversion.coerce_scale(value["scale"])
-        if "fit_to_page" in value:
-            entry["fit_to_page"] = bool(value["fit_to_page"])
-        if entry:
-            out[str(page)] = entry
-    return out
+    """解析 JSON 逐页设置（表单字段是字符串）；归一逻辑在 services.preview。"""
+    return preview.normalize_per_page(raw) if raw else {}
 
 
 @router.get("/api/preview/{token}/{name}")
@@ -115,7 +90,7 @@ async def submit_preview(request: Request) -> dict[str, Any]:
         info, view = await asyncio.gather(
             run_in_threadpool(preview.build_preview, files, meta, rotate, per_page),
             run_in_threadpool(jobs.submit_preview_job, record_fields, files,
-                              deps.reported_ip(record_fields, request)),
+                              deps.client_ip(request)),
             return_exceptions=True,
         )
         if isinstance(info, BaseException):
@@ -130,3 +105,91 @@ async def submit_preview(request: Request) -> dict[str, Any]:
         logging.exception("生成预览异常")
         raise HTTPException(500, _PREVIEW_INTERNAL)
     return {**info, "job_id": view["job_id"]}
+
+
+@router.post("/api/preview/{token}/settings", dependencies=[Depends(deps.post_slot)])
+async def update_preview_settings(token: str, request: Request) -> dict[str, Any]:
+    """就地重渲染预览（不重传文件）：旋转/缩放/纸张/页码就改后重画受影响的页。
+
+    旧路径下改一个旋转就要把整个文件重传一遍，用户看到「空白→重新出图」；
+    这里用 token 指向服务端已有的 job.pdf，只跑受影响页的 gs，响应与
+    POST /api/preview 同形，前端可以原地替换图片。
+    """
+    if not re.match(r"^[0-9a-f]{8,32}$", token):
+        raise PreviewInvalid("预览标识不合法")
+    payload = await _read_settings_body(request)
+    try:
+        info = await run_in_threadpool(preview.apply_settings, token, payload)
+    except PreviewExpired:
+        # 与 GET /api/preview/{token}/{name} 对齐：资源不存在就是 404，
+        # 客户端据 code=preview_expired 回退到「重传文件」路径。
+        return JSONResponse({"error": "预览已过期，请重新选择文件",
+                             "code": "preview_expired"}, status_code=404)
+    except JobError:
+        raise
+    except Exception:
+        logging.exception("就地重渲染预览异常")
+        raise HTTPException(500, _PREVIEW_INTERNAL)
+    # 记录同步是一次 SQLite 写：放线程池，别在事件循环里做
+    await run_in_threadpool(_sync_preview_record, payload, info.get("range"))
+    job_id = str(payload.get("job_id") or "").strip()
+    return {**info, **({"job_id": job_id} if job_id else {})}
+
+
+async def _read_settings_body(request: Request) -> dict[str, Any]:
+    """读取并校验设置请求体：累计字节上限 + JSON 对象。
+
+    只靠 Content-Length 不够（chunked 请求没有这个头），所以按流累计计数——
+    与上传路径 `deps.read_upload` 的双层校验同一思路。设置体积上限 64KB：
+    正常的逐页设置（几百页）也远小于它。
+    """
+    length = (request.headers.get("content-length") or "").strip()
+    if length.isdigit() and int(length) > _SETTINGS_BODY_LIMIT:
+        raise PayloadTooLarge("设置请求体过大")
+    total = 0
+    chunks: list[bytes] = []
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _SETTINGS_BODY_LIMIT:
+            raise PayloadTooLarge("设置请求体过大")
+        chunks.append(chunk)
+    try:
+        payload = json.loads(b"".join(chunks))
+    except (ValueError, UnicodeDecodeError):
+        raise JobError("请求内容不是合法的 JSON") from None
+    if not isinstance(payload, dict):
+        raise JobError("请求内容格式不正确")
+    return payload
+
+
+def _sync_preview_record(payload: dict[str, Any],
+                         rendered_range: list[int] | None = None) -> None:
+    """把就地重渲染后的几何参数同步到那条「未打印」记录（历史页不显示旧设置）。
+
+    记录同步失败不能影响预览本身：历史里最多显示旧参数，打印仍以 meta.json
+    为权威，所以这整段包在 try 里，只记 warning。
+    """
+    job_id = str(payload.get("job_id") or "").strip()
+    if not job_id:
+        return
+    try:
+        patch: dict[str, Any] = {}
+        if isinstance(payload.get("paper"), str) and payload["paper"] in PAPERS:
+            patch["paper"] = payload["paper"]
+        if "fit_to_page" in payload:
+            patch["fit"] = bool(payload["fit_to_page"])
+        elif "fit" in payload:
+            patch["fit"] = bool(payload["fit"])
+        if "rotate" in payload and conversion.valid_rotate(payload["rotate"]):
+            patch["rotate"] = conversion.coerce_rotate(payload["rotate"])
+        if "pages" in payload:
+            # 用渲染时归一/夹取过的范围（如 1-999 → 1-5），而不是用户原始输入；
+            # 全量预览（空 pages）与建档路径一致存 None。
+            rng = preview.coerce_range(payload["pages"])
+            patch["pages"] = list(rendered_range) if rng and rendered_range else None
+        if "per_page" in payload:
+            patch["per_page"] = preview.normalize_per_page(payload["per_page"])
+        jobs.update_preview_record(job_id, patch)
+    except Exception:
+        # 记录同步失败不影响预览：历史里最多显示旧参数，打印仍以 meta.json 为权威。
+        logging.warning("同步预览记录失败 job_id=%s", job_id, exc_info=True)
