@@ -90,7 +90,7 @@ async def submit_preview(request: Request) -> dict[str, Any]:
         info, view = await asyncio.gather(
             run_in_threadpool(preview.build_preview, files, meta, rotate, per_page),
             run_in_threadpool(jobs.submit_preview_job, record_fields, files,
-                              deps.reported_ip(record_fields, request)),
+                              deps.client_ip(request)),
             return_exceptions=True,
         )
         if isinstance(info, BaseException):

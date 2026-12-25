@@ -25,7 +25,7 @@ except ImportError:   # 环境豁免：宿主装不上 starlette 时 deps 测试
     Request = None
 
 if Request is not None:
-    from app.deps import client_ip, read_upload, reported_ip
+    from app.deps import client_ip, read_upload
 
 
 def _delete_db_jobs(*ids: str) -> None:
@@ -253,9 +253,19 @@ class DepsTests(unittest.TestCase):
 
         return Request(scope, receive)
 
-    def test_client_ip_xff_first_hop(self):
-        req = self._request([("x-forwarded-for", "1.2.3.4, 5.6.7.8")])
-        self.assertEqual(client_ip(req), "1.2.3.4")
+    def test_client_ip_uses_last_xff_hop(self):
+        """取最后一跳（nginx 追加/写入的真实客户端地址），不是客户端可控的首跳。"""
+        req = self._request([("x-forwarded-for", "1.2.3.4, 192.168.0.42")])
+        self.assertEqual(client_ip(req), "192.168.0.42")
+
+    def test_client_ip_ignores_spoofed_first_hop(self):
+        """伪造的 XFF 首跳不能进历史记录；取 nginx 写入的最后一跳内网地址。"""
+        req = self._request([("x-forwarded-for", "8.8.8.8, 10.0.0.7")])
+        self.assertEqual(client_ip(req), "10.0.0.7")
+
+    def test_client_ip_skips_invalid_entries(self):
+        req = self._request([("x-forwarded-for", "unknown, 192.168.1.5")])
+        self.assertEqual(client_ip(req), "192.168.1.5")
 
     def test_client_ip_direct_host(self):
         self.assertEqual(client_ip(self._request()), "10.0.0.9")
@@ -263,17 +273,9 @@ class DepsTests(unittest.TestCase):
     def test_client_ip_unknown_client(self):
         self.assertEqual(client_ip(self._request(client=None)), "-")
 
-    def test_reported_ip_accepts_valid_ipv4(self):
-        req = self._request()
-        self.assertEqual(reported_ip({"client_ip": "8.8.8.8"}, req), "8.8.8.8")
-
-    def test_reported_ip_rejects_invalid_and_falls_back_to_xff(self):
-        req = self._request([("x-forwarded-for", "1.2.3.4, 10.0.0.1")])
-        self.assertEqual(reported_ip({"client_ip": "<script>bad</script>"}, req),
-                         "1.2.3.4")
-
-    def test_reported_ip_empty_falls_back_to_direct_client(self):
-        self.assertEqual(reported_ip({"client_ip": ""}, self._request()), "10.0.0.9")
+    def test_client_ip_non_ip_host_is_dash(self):
+        """TestClient / unix socket 这类非地址 host 不能原样写进库（历史里会显示乱码样）。"""
+        self.assertEqual(client_ip(self._request(client=("testclient", 50000))), "-")
 
     def test_read_upload_rejects_oversize(self):
         req = self._request(

@@ -27,27 +27,35 @@ def post_slot() -> Iterator[None]:
 
 
 def client_ip(request: Request) -> str:
-    """取请求来源 IP：X-Forwarded-For 首跳优先，无则直连地址，拿不到返回 "-"。"""
-    fwd = request.headers.get("X-Forwarded-For")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "-"
+    """取作业来源 IP（历史记录里展示的那个地址）。
 
+    **取 X-Forwarded-For 的最后一跳，不取首跳**：本服务是局域网内网部署，首跳完全由
+    客户端控制（随手带一个 `X-Forwarded-For: 1.2.3.4` 就能伪造来源，历史里就会出现
+    一条不属于任何人的记录）。入口只有 nginx（print-web），它在 nginx.conf 里用
+    `$remote_addr` **覆盖** XFF，所以最后一跳就是真实客户端的内网地址；就算部署的是
+    旧版 nginx（`$proxy_add_x_forwarded_for` 追加式），最后一跳仍是 nginx 看到的
+    `$remote_addr`，同样可信。
 
-def reported_ip(fields: dict[str, str], request: Request) -> str:
-    """取作业来源 IP：优先接受前端上报的 client_ip，非法值回退服务端来源 IP。
-
-    client_ip 是信任边界输入（随表单提交、存库展示），必须做形状校验：
-    仅接受 ipaddress 能解析的 IPv4/IPv6 字面量，超长（>45 字符）直接视为非法；
-    非法/缺失时回退 client_ip(request) 的 XFF 首跳 / 直连逻辑。
+    没有 XFF（开发态直连 / vite 代理）时用直连地址；拿不到或不是合法 IP
+    返回 "-"（不要往库里塞 "testclient" 这类非地址字符串）。
     """
-    value = fields.get("client_ip", "").strip()
-    if value and len(value) <= 45:
-        try:
-            return str(ipaddress.ip_address(value))
-        except ValueError:
-            pass
-    return client_ip(request)
+    forwarded = request.headers.get("X-Forwarded-For") or ""
+    for raw in reversed(forwarded.split(",")):
+        normalized = _as_ip(raw.strip())
+        if normalized:
+            return normalized
+    host = request.client.host if request.client else ""
+    return _as_ip(host) or "-"
+
+
+def _as_ip(value: str) -> str | None:
+    """把字符串归一成 IPv4/IPv6 字面量；非法/过长返回 None（不做任何宽松解析）。"""
+    if not value or len(value) > 45:
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
 
 
 async def read_upload(request: Request) -> tuple[dict[str, str], list[tuple[str, bytes]]]:

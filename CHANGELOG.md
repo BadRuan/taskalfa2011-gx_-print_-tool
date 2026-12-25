@@ -14,6 +14,7 @@
 - 测试：扩展名白名单 5 项、损坏图片 2 项、日志解析 3 项、分页 2 项，共 12 条新回归用例。
 - 回归测试：预览建档 → 带 `job_id` 打印「一个文件一条记录」（`submit_print` 函数级 + `POST /api/print` 接口级各一条），防止「预览留的未打印记录 + 打印新建记录」双记录回归。
 - `per_page` 落库（`jobs.per_page`，JSON 文本）：此前逐页旋转/缩放只存在于内存与预览 `meta.json`，重启后从 SQLite 恢复的记录没有这项设置。
+- **来源 IP 改为客户端在局域网里的真实地址**：`deps.client_ip` 从「XFF 首跳」改为取**最后一跳**（nginx 用 `$remote_addr` 覆盖写入，旧版 nginx 的追加式也成立），客户端自带的首跳一律不采信（此前随手带一个 `X-Forwarded-For: 1.2.3.4` 就能伪造历史记录里的来源）；不再接收前端上报的 `client_ip` 表单字段（字段仍被忽略，旧前端兼容）。非 IP 的直连 host（TestClient/unix socket）记为 `-`，不再把 `"testclient"` 这类字符串写进库。
 - 错误响应体新增机器可读 `code` 字段：`{"error": "中文说明", "code": "preview_expired"}`。客户端不再靠中文文案分支（文案一改就静默失效）。已登记：`bad_request` / `payload_too_large` / `preview_invalid` / `preview_expired` / `record_not_found` / `record_conflict` / `not_found` / `busy` / `internal_error`，清单见 `app/errors.py` 表头。
 - 测试：老库补列迁移、`per_page` 往返读写、错误码 6 种、token 打印后的上传清理，共 5 条新回归用例。
 - 公文常用字体随镜像安装：`fonts/` 目录 11 款（方正小标宋/大标宋/仿宋_GBK/黑体_GBK/楷体_GBK/隶二/启体、仿宋_GB2312、楷体_GB2312、华文中宋）COPY 进 `/usr/share/fonts/ziti`，构建期 `fc-cache`；docx 引用的真名（含中文名）直接命中，转换出的 PDF 按真名嵌入字体（pdffonts 验证）。
@@ -26,7 +27,7 @@
 - 预览图片 URL 带**逐页**版本号 `?v=<该页文件 mtime_ns>`：重画过的页换 URL（全站 `cache-control: no-store`，URL 不变的话浏览器会一直显示旧图），没重画的页 URL 保持不变，浏览器不会为它们重新发请求。
 - `preview_payload()` 统一两条路径的响应构造，响应体补齐 `rotate` / `per_page` 回显字段。
 - `jobs.update_preview_record()`：就地重渲染后把 `paper`/`fit`/`rotate`/`pages`/`per_page` 同步到那条「未打印/出错」记录（历史页不会一直显示最早的参数），已流转的记录绝不修改。
-- 测试：就地重渲染（只重画变化页 / 缺图补画 / 范围变化 / 参数未变不起 gs / 过期 / meta 损坏 / 起始页超界）、逐页聚合、并行切段覆盖、`merge_settings` 归一、记录同步与状态不可改写，以及新端点的 200/404/400，共 22 条新用例（含并行分支、渲染失败清理、非法 pages 类型）。
+- 测试：就地重渲染（只重画变化页 / 缺图补画 / 范围变化 / 参数未变不起 gs / 过期 / meta 损坏 / 起始页超界）、逐页聚合、并行切段覆盖、`merge_settings` 归一、记录同步与状态不可改写，以及新端点的 200/404/400，共 23 条新用例（含并行分支、渲染失败清理、非法 pages 类型、来源 IP 取最后一跳）。
 
 ### Changed
 

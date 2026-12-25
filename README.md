@@ -150,10 +150,13 @@ OSError: Dockerfile not found in .../dev_project/taskalfa-print/Dockerfile
 | `print-backend` | `tasklafa-print-backend:latest` | 不发布宿主端口 | 打印管线 API（8080 在 compose 内网）；挂载 `/home/ruanfumin/Documents/Docker/tasklafa_print/data:/data:Z` |
 | `print-web` | `tasklafa-print-web:latest` | `${WEB_PORT:-8088}:80` | nginx 托管前端静态文件 + 反代 `/api/` 到 `print-backend:8080` |
 
-反向代理（`print_vue/nginx.conf`）经 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`
-与 `X-Real-IP $remote_addr` 兜底提供**打印来源 IP**；前端会先探测终端公网 IP 随表单上报
-（`client_ip` 字段），后端校验为合法 IPv4/IPv6 后记录，非法或缺失时回退到上述服务端来源 IP
-（见 `app/deps.py::reported_ip`）。
+**打印来源 IP 由服务端自己判定，记录的是**客户端在局域网里的真实地址**：nginx
+（`print_vue/nginx.conf`）用 `proxy_set_header X-Forwarded-For $remote_addr` **覆盖**该头，
+后端 `app/deps.py::client_ip` 取 XFF 的**最后一跳**（客户端自带的首跳一律不采信，防伪造），
+无 XFF 时用直连地址，非法/缺失记为 `-`。
+
+前端**不再**上报 `client_ip`：内网部署下浏览器探到的公网 IP 是整栋楼共享的出口地址，
+对「谁打的」没有意义；旧版前端仍带这个字段也无妨，后端只把它当普通表单字段忽略。
 
 只重建后端镜像并滚动更新：
 
@@ -251,7 +254,7 @@ cd ~/Documents/print_server && podman-compose up -d
 | GET | `/api/health` | `{"ok": true}` |
 | GET | `/api/state` | 打印机状态 + 最近作业列表 |
 | GET | `/api/jobs` | 全量打印记录（前端「打印历史」页用） |
-| POST | `/api/preview` | multipart：`files`(可多个) / `paper` / `fit`或`fit_to_page` / `pages`（如 `1-4`）/ `rotate`(0/90/180/270) / `scale`(百分数) / `per_page`(逐页 JSON) / `job_id`(复用预览建档记录) / `client_ip`(前端上报终端公网 IP) → 预览 token + 每页 PNG 地址；页码范围格式错 → 400 |
+| POST | `/api/preview` | multipart：`files`(可多个) / `paper` / `fit`或`fit_to_page` / `pages`（如 `1-4`）/ `rotate`(0/90/180/270) / `scale`(百分数) / `per_page`(逐页 JSON) / `job_id`(复用预览建档记录) → 预览 token + 每页 PNG 地址；页码范围格式错 → 400（来源 IP 由服务端从 XFF 最后一跳判定，不接受前端上报） |
 | GET | `/api/preview/<token>/p<N>.png` | 预览图（灰度 PNG，120dpi，页号=文档真实页号；URL 带 `?v=<rev>` 做缓存失效） |
 | POST | `/api/preview/<token>/settings` | JSON：`paper`/`fit_to_page`(或`fit`)/`pages`/`rotate`/`scale`/`per_page`/`job_id`，就地重渲染（不重传文件），响应与 `POST /api/preview` 同形；token 过期 → 404 `preview_expired` |
 | POST | `/api/print` | multipart：`token`（+ 可选 `job_id` 复用预览记录）或 `file` + `copies`/`duplex`/`paper`/`pages`/`fit` → 400 字段不合法（份数、页码范围、`job_id` 不存在/已打印）；413 超限；503 并发满 |

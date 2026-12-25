@@ -194,6 +194,28 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("页码范围不合法", r.text)
 
+    def test_job_source_ip_is_lan_address_from_xff(self):
+        """历史记录里的来源 IP = nginx 写入的局域网地址；伪造首跳/表单字段都不采信。"""
+        tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        tmp.write(b"%PDF-1.4\n%%EOF")
+        tmp.close()
+        orig = jobs.make_test_pdf
+        jobs.make_test_pdf = lambda: tmp.name
+        try:
+            raw, ctype = tf.MultipartTests._body(
+                {"client_ip": "8.8.8.8", "pad": "1"}, {})
+            r = self.client.post(
+                "/api/test", content=raw,
+                headers={"Content-Type": ctype,
+                         "X-Forwarded-For": "8.8.8.8, 192.168.1.9",
+                         "X-Real-IP": "9.9.9.9"},
+            )
+        finally:
+            jobs.make_test_pdf = orig
+            os.unlink(tmp.name)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["job"]["client_ip"], "192.168.1.9")
+
     def test_print_bad_copies_400(self):
         for bad in ("abc", "0", "150"):
             with self.subTest(copies=bad):
