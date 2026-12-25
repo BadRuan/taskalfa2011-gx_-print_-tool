@@ -1887,19 +1887,23 @@ class RasterGeometryEquivalenceTests(unittest.TestCase):
     def test_global_and_per_page_rasters_are_identical(self):
         if not shutil.which("gs"):
             self.skipTest("gs 不在宿主 PATH（容器里会跑）")
-        pdf = conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH",
-                               "-sDEVICE=pdfwrite", "-sOutputFile=%stdout",
-                               os.path.join(os.path.dirname(os.path.dirname(
-                                   os.path.abspath(__file__))),
-                                   "experiments", "cal.pdf")])
         with tempfile.TemporaryDirectory() as tmp:
+            # 自己造一张不对称的标定页（不用仓库里的 experiments/cal.pdf：
+            # 那个目录不一定会跟测试一起进容器）
+            ps = os.path.join(tmp, "cal.ps")
+            with open(ps, "w") as f:
+                f.write("%!PS\n"
+                        "0 setgray 100 100 moveto 300 500 lineto 300 100 lineto fill\n"
+                        "0.5 setgray 72 700 moveto 400 700 lineto 400 730 lineto fill\n"
+                        "showpage\n")
             src = os.path.join(tmp, "in.pdf")
-            with open(src, "wb") as f:
-                f.write(pdf)
+            conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH",
+                             "-sDEVICE=pdfwrite", "-sOutputFile=" + src, ps])
             cases = [
                 ({"rotate": 90}, {"1": {"rotate": 90}}),
                 ({"rotate": 90, "scale": 80}, {"1": {"rotate": 90, "scale": 80}}),
                 ({"rotate": 180}, {"1": {"rotate": 180}}),
+                ({"rotate": 270, "scale": 60}, {"1": {"rotate": 270, "scale": 60}}),
             ]
             for global_opts, per_page in cases:
                 a = os.path.join(tmp, "a.raster")
