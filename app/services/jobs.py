@@ -157,7 +157,7 @@ def _process_job(job_id: str) -> None:
             "rotate": job.get("rotate", 0),
             # 全局缩放也是预览的几何权威（meta.scale），旧实现没随任务传下去，
             # 导致「预览缩到 80%」打印时却按 100% 出纸。
-            "scale": job.get("scale", 100),
+            "scale": job.get("scale") or 100,
             "pages": pages,
             "title": job["name"],
             # 逐页设置随预览 meta 落到 job，打印时透传给渲染层，保证所见即所打。
