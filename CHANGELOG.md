@@ -47,6 +47,8 @@
 
 ### Changed
 
+- 文档：把「`podman-compose up` 会在你没传 `--build` 时也重建镜像」的完整因果写进 README——判断依据是**源码 mtime vs 镜像时间**，而 `git checkout`/合并分支会刷新 mtime；两条重建路径都走 OCI 构建、静默丢失 HEALTHCHECK。补上「每次 checkout/合并后重新 `--format docker` 构建」与「用 `podman image inspect … Created` + `podman inspect … Healthcheck` 双重核对」的可复制命令，以及日常运维表里的 HEALTHCHECK 自检行。
+
 - **打印链路全流式化，内存不再随页数增长**：① `pdf_to_raster` 逐页分支改成边渲边写文件（旧实现先收进 `parts` 列表再 `concat_rasters` 复制一遍，峰值是成品的 2~3 倍）；② `patch_raster_header` 改用 `mmap` 就地改每页 4 个字节（旧实现 `bytearray(f.read())` 整份读入再全量回写）；③ `raster_to_kpsl` 让滤镜直接写目标文件，再用 `mmap` 就地修正 S/C 块（旧实现收 PIPE + 两次整份复制）；④ 新增 `sending.send_file` 按 1 MB 分块发送（旧实现 `f.read()` 再发）。结果：峰值内存从「成品 3 倍」降到「一页 + 1 MB」，200 页作业不再依赖机器内存。
 - **打印几何与预览统一**：`pdf_to_raster` 新增唯一命令构造函数 `_raster_cmd`，全局路径不再交换设备盒、不再发裸 `rotate`，改为与预览/逐页路径共用 `page_transform`（纸张盒恒定 + 绕中心变换）。实测（真 gs）同一参数下两条路径产出的光栅**逐字节相同**。
 - **全局缩放不再丢**：`submit_print` 从预览 meta 读 `scale` 并落库，`_process_job` 透传给渲染层。此前「预览缩到 80%」打印时按 100% 出纸。

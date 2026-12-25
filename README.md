@@ -119,14 +119,28 @@ podman-compose up -d
 OCI 格式构建会**静默忽略 Dockerfile 的 HEALTHCHECK**（项目自述限制）。先用 `podman build --format docker`
 预构建、`up` 直接引用镜像，健康检查才生效。
 
-> ⚠️ **`--force-recreate` 会连带重建镜像**（实测 2026-12-25，podman-compose 1.6）：
-> `podman-compose up -d --force-recreate` 会用它自己的 OCI build 覆盖你刚 `podman build --format docker`
-> 出来的同名镜像，HEALTHCHECK 因此**静默丢失**（`podman inspect <容器> --format '{{json .Config.Healthcheck}}'`
-> 变成 `null`，且不会有任何报错）。需要重建容器时一定加 `--no-build`：
+> ⚠️ **`podman-compose up` 会在你以为不会构建的时候重建镜像**（实测 2026-12-25，podman-compose 1.6）。
+> 它判断「要不要重建」看的是**源码 mtime 与镜像时间**，而不是你有没有传 `--build`：
+>
+> - `up -d --force-recreate` 会重建镜像（`--force-recreate` 也管镜像）；
+> - 就算加了 `--no-build`，**只要工作区文件比镜像新它仍然重建**——而 `git checkout` /
+>   合并分支 / 换分支都会重写文件、刷新 mtime。
+>
+> 这两条路径都走 podman-compose 自己的 **OCI build**，HEALTHCHECK 会被**静默丢弃**：
+> `podman inspect <容器> --format '{{json .Config.Healthcheck}}'` 变成 `null`，无任何报错。
+> 所以**每次 `git checkout`/合并之后都要重新用 `--format docker` 构建一次**，并且核对镜像
+> 没被换掉（镜像 ID 与 Created 时间都不能变）：
+>
 > ```bash
 > podman build --format docker --http-proxy=false -t tasklafa-print-backend:latest taskalfa-print
+> podman image inspect localhost/tasklafa-print-backend:latest --format '{{.ID}} {{.Created}}'   # 记下
 > podman-compose up -d --no-build --force-recreate print-backend
+> podman image inspect localhost/tasklafa-print-backend:latest --format '{{.ID}} {{.Created}}'   # 必须没变
+> podman inspect print-backend --format '{{json .Config.Healthcheck}}'                          # 必须非 null
 > ```
+>
+> （`print-web` 的 Dockerfile 本身没定义 HEALTHCHECK，所以只有后端需要这套核对；
+> 要前端也有探活得先给前端镜像加一条 `HEALTHCHECK`。）
 
 ### ⚠️ compose 的 build.context 为什么用 `${WORKSPACE_DIR}` 而不是 `..`
 
@@ -205,11 +219,12 @@ podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据�
 | 操作 | 命令 |
 |---|---|
 | 构建 + 起栈 | `podman build --format docker --http-proxy=false -t tasklafa-print-backend:latest taskalfa-print`（前端同理）+ `podman-compose up -d` |
-| 看日志 | `podman-compose logs -f --tail 100`（单服务：`podman logs -f --tail 100 print-backend`） |
+| 看日志 | `podman-compose logs -f --tail 100`（单服务：`podman logs -f --tail 100 print-backend`；`app.*` 的 INFO 日志由 `LOG_LEVEL` 控制，默认开） |
 | 停止并删除容器 | `podman-compose down`（**数据不受影响**） |
 | 看容器状态 | `podman-compose ps` |
 | 健康检查 | `curl http://127.0.0.1:8088/api/health` → `{"ok": true}` |
 | 健康状态 | `podman inspect print-backend --format '{{.State.Health.Status}}'` → `healthy` |
+| 查 HEALTHCHECK 是否还在 | `podman inspect print-backend --format '{{json .Config.Healthcheck}}'`（`null` = 被 podman-compose 重建丢掉了，见上文重新构建） |
 
 ### 数据备份与迁移
 
