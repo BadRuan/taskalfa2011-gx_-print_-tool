@@ -45,7 +45,10 @@ docker-compose.yml            # 双服务编排（print-backend + print-web）�
                               #   软链到工作区根目录供 `podman-compose up` 使用
 .dockerignore                 # 构建上下文只留 app/ 与 rastertokpsl_A3
 .gitignore                    # 兜底：data/、日志、__pycache__ 不入库
-app/server.py                 # 服务主程序：HTTP API + 转换 + KPSL 生成 + 作业队列（纯 API，无内置页面）
+app/main.py                   # FastAPI 应用装配：路由挂载、错误转换、启动后台线程（纯 API，无内置页面）
+app/routers/                  # HTTP 层：health / state / jobs / print / preview（旧 server.py 的 do_GET/do_POST 分支）
+app/services/                 # 业务层：conversion(转换+栅格+KPSL) / jobs(作业与队列) / db(SQLite) / preview / printer(SNMP) / sending(9100)
+app/deps.py, schemas.py, config.py, errors.py   # 依赖注入、wire 序列化、常量配置、错误类型
 rastertokpsl_A3               # 京瓷官方滤镜（ELF x86-64，217KB）
 kyocera_linuxdrv_..._v8.1305.zip  # 官方驱动包（PPD + 滤镜 + 安装脚本，逆向依据）
 技术档案.md                    # ★ 全部技术结论、公式、踩坑清单
@@ -61,7 +64,7 @@ tests/                        # 单元与接口测试（stdlib unittest，零依
 ```
 ~/Documents/taskalfa-print/                    # 本仓库（后端）：设计文件（代码/文档/实验），入 git
 ~/Documents/taskalfa-print/print_vue/          # 前端仓库（Vue 3 + TS + TailwindCSS + daisyUI），独立管理
-~/Documents/Docker/tasklafa_print/data/        # 容器 /data 卷：jobs/、preview/、jobs.json、testkit/
+~/Documents/Docker/tasklafa_print/data/        # 容器 /data 卷：jobs/、preview/、jobs.db、testkit/
                                                #   不入 git，docker-compose.yml 以 -v .../data:/data:Z 挂载
 ```
 
@@ -77,7 +80,7 @@ tests/                        # 单元与接口测试（stdlib unittest，零依
 | **Web 服务端口** | **8088/tcp** | 唯一需要对外开放的端口（print-web 容器 `${WEB_PORT:-8088}:80`）。后端 print-backend **不发布宿主端口**，只在 compose 内网供 nginx 反代 `/api/` |
 | 打印机数据口（出向） | `192.168.0.199:9100/tcp` | 服务主动连打印机发 KPSL 流，**不需要映射、不需要开防火墙** |
 | 打印机 SNMP（出向） | `192.168.0.199:161/udp` | 查在线状态 / 面板文本 / 累计页数 |
-| **目录映射** | `<宿主>…/data` → 容器 **`/data`** | 作业、预览、`jobs.json`、测试素材全在这里；**容器删了重建数据也不丢**，镜像里没有任何业务数据 |
+| **目录映射** | `<宿主>…/data` → 容器 **`/data`** | 作业、预览、`jobs.db`（v2.0.2 起从 `jobs.json` 迁移）、测试素材全在这里；**容器删了重建数据也不丢**，镜像里没有任何业务数据 |
 | 其它入站端口 | 无 | 容器不需要其它任何入站端口 |
 
 - 默认访问地址：`http://<主机IP>:8088/`（前端三页；API 在 `/api/`，由 nginx 反代到后端）
