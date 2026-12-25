@@ -13,9 +13,15 @@
 - `requirements.txt`：Python 依赖从 Dockerfile 单行 `pip install` 抽出来并加上版本区间（`>=` 当前实测版、`<` 下一主版本），镜像重建不再无约束拉新版本。
 - 测试：扩展名白名单 5 项、损坏图片 2 项、日志解析 3 项、分页 2 项，共 12 条新回归用例。
 - 回归测试：预览建档 → 带 `job_id` 打印「一个文件一条记录」（`submit_print` 函数级 + `POST /api/print` 接口级各一条），防止「预览留的未打印记录 + 打印新建记录」双记录回归。
+- `per_page` 落库（`jobs.per_page`，JSON 文本）：此前逐页旋转/缩放只存在于内存与预览 `meta.json`，重启后从 SQLite 恢复的记录没有这项设置。
+- 错误响应体新增机器可读 `code` 字段：`{"error": "中文说明", "code": "preview_expired"}`。客户端不再靠中文文案分支（文案一改就静默失效）。已登记：`bad_request` / `payload_too_large` / `preview_invalid` / `preview_expired` / `record_not_found` / `record_conflict` / `not_found` / `busy` / `internal_error`，清单见 `app/errors.py` 表头。
+- 测试：老库补列迁移、`per_page` 往返读写、错误码 6 种、token 打印后的上传清理，共 5 条新回归用例。
 
 ### Changed
 
+- `PRAGMA journal_mode=WAL` 只在 `init_db()` 设一次，不再每条连接都执行：WAL 是库文件级持久设置，原来等于每次连接都发起一次写事务。
+- `init_db()` 增加老库补列（`ALTER TABLE ... ADD COLUMN`）：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，v2.0.2 时期建的 `jobs.db` 若缺 `per_page`，升级后写记录会直接 `no column named per_page` 而整条存不进去。
+- token 打印完成后清理预览阶段落的原始上传（记录只引用 `job.pdf`）：此前每个「预览→打印」的文件都会在作业目录里留一份原始上传，最长压 30 天。
 - **容器内监听端口改为固定常量**：`config.WEB_PORT` 移除，改为 `config.APP_PORT = 8080`（不读环境变量）。`WEB_PORT` 今后**仅**表示 compose 的宿主发布端口。此前两者同名，若把它补进 compose 的 `environment:` 会让 HEALTHCHECK 探错端口，容器永久 `unhealthy`。
 - Dockerfile 的 HEALTHCHECK 直接探 `127.0.0.1:8080`，不再读环境变量。
 - 存储初始化从模块导入期移到应用启动期：新增 `jobs.init_storage()`，由 `app.main.lifespan` 显式调用；`preview.ensure_dirs()` 同理按需建目录。导入 `app.services.*` 不再要求 `DATA_DIR` 可写。

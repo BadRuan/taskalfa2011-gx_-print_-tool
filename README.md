@@ -250,6 +250,10 @@ cd ~/Documents/print_server && podman-compose up -d
 | POST | `/api/print` | multipart：`token`（+ 可选 `job_id` 复用预览记录）或 `file` + `copies`/`duplex`/`paper`/`pages`/`fit` → 400 字段不合法（份数、页码范围、`job_id` 不存在/已打印）；413 超限；503 并发满 |
 | POST | `/api/test` | 打印内置测试页 |
 
+错误响应统一为 `{"error": "中文说明", "code": "机器可读码"}`（4xx/5xx 同形）。`code` 用于客户端分支，
+目前有 `bad_request` / `payload_too_large` / `preview_invalid` / `preview_expired` / `record_not_found` /
+`record_conflict` / `not_found` / `busy` / `internal_error`，完整语义表见 `app/errors.py` 文件头。
+
 ## 测试与验证
 
 ```bash

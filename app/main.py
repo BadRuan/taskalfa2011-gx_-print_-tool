@@ -25,6 +25,15 @@ def should_suppress(path: str, code: int | None) -> bool:
     return path in ("/api/state", "/api/health") and code is not None and code < 400
 
 
+# HTTP 状态码 → 错误码（与 app/errors.py 的作业错误码同一套命名；客户端只认 code）。
+_HTTP_CODES = {404: "not_found", 503: "busy", 500: "internal_error"}
+
+
+def _http_code(status: int) -> str:
+    """HTTP 状态码 → 机器可读错误码（未登记的状态码归为 http_<status>）。"""
+    return _HTTP_CODES.get(status, "http_%d" % status)
+
+
 # uvicorn 的 access 日志模板固定为：
 #   '%s - "%s %s HTTP/%s" %d'
 # （客户端地址、方法、路径、HTTP 版本、状态码）。我们用正则匹配**渲染后的消息**，
@@ -95,8 +104,9 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(JobError)
     async def _job_error(request: Request, exc: JobError) -> Response:
-        code = 413 if isinstance(exc, PayloadTooLarge) else 400
-        return JSONResponse({"error": str(exc)}, status_code=code)
+        status = 413 if isinstance(exc, PayloadTooLarge) else 400
+        # code 是给客户端的机器可读分支键（见 app/errors.py），error 仍是中文文案
+        return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, exc: StarletteHTTPException) -> Response:
@@ -105,8 +115,10 @@ def create_app() -> FastAPI:
                 {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
             )
         if exc.status_code == 404:
-            return JSONResponse({"error": "未找到该接口"}, status_code=404)
-        return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
+            return JSONResponse({"error": "未找到该接口", "code": "not_found"},
+                                status_code=404)
+        return JSONResponse({"error": str(exc.detail), "code": _http_code(exc.status_code)},
+                            status_code=exc.status_code)
 
     _install_log_filter()
     return app

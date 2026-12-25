@@ -329,6 +329,51 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/jobs?limit=5000").status_code, 422)
         self.assertEqual(self.client.get("/api/jobs?offset=-1").status_code, 422)
 
+    def test_error_body_carries_machine_readable_code(self):
+        """错误体 = {"error": 中文文案, "code": 机器可读码}，客户端不再靠文案分支。"""
+        r = self.client.get("/api/nope")
+        self.assertEqual(r.json()["code"], "not_found")
+
+        # 参数校验 → 默认码
+        r = self._post("/api/print", {"pages": "9-1"}, {"a.pdf": ("a.pdf", b"%PDF")})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json()["code"], "bad_request")
+
+        # 预览 token 形状不合法 / 已过期
+        r = self._post("/api/print", {"token": "not-a-token"}, {})
+        self.assertEqual(r.json()["code"], "preview_invalid")
+        r = self._post("/api/print", {"token": "ffffffffffffffff"}, {})
+        self.assertEqual(r.json()["code"], "preview_expired")
+
+        # job_id 不存在 / 已终结
+        r = self._post("/api/print", {"job_id": "gone-1"},
+                       {"a.pdf": ("a.pdf", b"%PDF")})
+        self.assertEqual(r.json()["code"], "record_not_found")
+        done = {"id": "done-code", "name": "d.pdf", "status": "done",
+                "created_ts": time.time(), "finished_ts": time.time()}
+        with jobs._lock:
+            jobs._jobs[done["id"]] = done
+        try:
+            r = self._post("/api/print", {"job_id": "done-code"},
+                           {"a.pdf": ("a.pdf", b"%PDF")})
+            self.assertEqual(r.json()["code"], "record_conflict")
+        finally:
+            with jobs._lock:
+                jobs._jobs.pop("done-code", None)
+
+        # 并发满 → 503 busy
+        held = 0
+        try:
+            for _ in range(MAX_POST_CONCURRENCY):
+                self.assertTrue(deps.post_slots.acquire(blocking=False))
+                held += 1
+            r = self._post("/api/print", {"pages": "1"}, {"a.pdf": ("a.pdf", b"%PDF")})
+            self.assertEqual(r.status_code, 503, r.text)
+            self.assertEqual(r.json()["code"], "busy")
+        finally:
+            for _ in range(held):
+                deps.post_slots.release()
+
     def test_print_with_preview_job_id_keeps_single_history_row(self):
         """回归：带上预览建档的 job_id 后，历史里这个文件只有一条记录。
 
