@@ -533,6 +533,23 @@ def submit_preview_job(
     return view
 
 
+def discard_preview_record(job_id: str) -> None:
+    """回滚预览建档留下的 unprinted 记录（行 + 作业目录 + 内存索引）。
+
+    POST /api/preview 把渲染与建档并行后，渲染失败时建档线程可能已落盘：
+    用户拿到 400 且不知道 job_id，不回滚就会在历史里永久留一条幽灵
+    「未打印」，重试还会再建一条。只删 status 仍为 unprinted 的行——
+    已流转 pending/printing/done 的记录绝不碰。
+    """
+    with _lock:
+        job = _jobs.get(job_id)
+        if job is None or job.get("status") != "unprinted":
+            return
+        del _jobs[job_id]
+    db.delete_job(job_id)
+    shutil.rmtree(os.path.join(JOBS_DIR, job_id), ignore_errors=True)
+
+
 def submit_test(ip: str) -> dict[str, Any]:
     """生成测试页作业并排入队列，返回作业（旧 ``_handle_test`` 语义平移）。
 

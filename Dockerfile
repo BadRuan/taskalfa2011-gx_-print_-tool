@@ -34,7 +34,10 @@ ENV LANG=C.UTF-8 \
 #   libreoffice-calc      xlsx → PDF（缺了会报 source file could not be loaded，实测）
 #   libreoffice-impress   pptx → PDF（同上）
 #   cups-libs             滤镜运行时依赖
-#   fontconfig + Noto CJK 中文字体（否则中文变方框）
+#   fontconfig + Noto CJK 中文字体（否则中文变方框）；Noto Serif CJK 供「宋体」别名落地
+#   fonts/ → /usr/share/fonts/ziti：公文常用字体（仿宋_GB2312、楷体_GB2312、方正小标宋等），
+#     docx 引用的字体名直接命中；69-ziti.conf 把宋体/黑体/微软雅黑等 Windows 名别名到已装字体，
+#     否则 LibreOffice 全部替换成 Noto Sans，公文版式失真（见 fonts/README.md）
 # 国内网络 mirrors.fedoraproject.org 不可达（dnf 源同镜像一样走国内加速站）：
 #   dnf5 的 repo 定义在 /usr/share/dnf5/repos.d/，metalink 换中科大 USTC baseurl（USTC 布局无 /linux 段）；
 #   fedora-cisco-openh264 无国内镜像，直接禁用。
@@ -54,6 +57,7 @@ RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https:/
         cups-libs \
         fontconfig \
         google-noto-sans-cjk-fonts \
+        google-noto-serif-cjk-fonts \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
@@ -72,6 +76,21 @@ WORKDIR /app
 # 注意：COPY app /app/app 保留目录结构，使 `import app.main` 能找到 /app/app/main.py
 COPY --chmod=755 app /app/app
 COPY --chmod=755 rastertokpsl_A3 /app/rastertokpsl_A3
+
+# 公文字体 + Windows 字体名别名：fc-cache 在构建期生成缓存，运行期零开销。
+# COPY 整个 fonts/（.ttf + 69-ziti.conf；README 被 .dockerignore 的 *.md 排除），
+# 避免 *.ttf 通配静默漏掉未来的 .otf/.ttc/.TTF。
+COPY fonts/ /usr/share/fonts/ziti/
+COPY fonts/69-ziti.conf /etc/fonts/conf.d/69-ziti.conf
+# 构建期硬断言：别名目标族名不存在就让 build 失败（Fedora 改包名/字体漏装时
+# 不静默上线，否则公文又会回退成 Noto Sans 而测试全绿）。fc-match 的字符串
+# 参数会按 Name-Style 解析（连字符被当 style 分隔），必须用 :family= 显式语法。
+RUN fc-cache -f >/dev/null \
+    && for fam in 'Noto Serif CJK SC' 'Noto Sans CJK SC' 'KaiTi_GB2312' \
+                  'FangSong_GB2312' 'FZHei-B01' 'FZXiaoBiaoSong-B05S'; do \
+         fc-match -f '%{family[0]}\n' ":family=$fam" | grep -qx "$fam" \
+           || { echo "缺失字体族: $fam"; exit 1; }; \
+       done
 
 # 兜底目录；真实数据来自挂载卷，镜像内不存放任何业务数据
 RUN mkdir -p /data/jobs

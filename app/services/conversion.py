@@ -6,6 +6,9 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
+import threading
+import zipfile
 from typing import Any
 
 try:
@@ -36,6 +39,11 @@ from app.errors import JobError
 # 上限见 config.MAX_IMAGE_PIXELS（A3@600dpi 约 3400 万像素，留了近 6 倍余量）。
 if HAVE_PIL:
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+# LibreOffice 同一个 UserInstallation 目录不允许多个 soffice 进程并发（第二个
+# 静默不产出 PDF，to_pdf 会误报「文档转换失败」）。预热线程与用户转换、
+# 并发上传之间必须串行；锁粒度只包 LO 调用，gs/Pillow 不受影响。
+_lo_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------- conversion
@@ -108,9 +116,10 @@ def to_pdf(src: str, outdir: str) -> str:
     out = os.path.join(outdir, "conv.pdf")
     prof = "file://" + os.path.join(DATA_DIR, ".lo")
     try:
-        _run(["libreoffice", "--headless", "--norestore",
-              "-env:UserInstallation=" + prof,
-              "--convert-to", "pdf", "--outdir", outdir, src], timeout=600)
+        with _lo_lock:
+            _run(["libreoffice", "--headless", "--norestore",
+                  "-env:UserInstallation=" + prof,
+                  "--convert-to", "pdf", "--outdir", outdir, src], timeout=600)
     except Exception:
         logging.exception("libreoffice 转换异常")  # 真实原因进容器日志
         # 容错：libreoffice 偶发非零退出但仍可能已产出 PDF，先看产物再定
@@ -121,6 +130,58 @@ def to_pdf(src: str, outdir: str) -> str:
             return os.path.join(outdir, name)
     # 旧实现这里吞掉 libreoffice 的错误只抛 "convert failed"，日志里看不到根因
     raise JobError("文档转换失败：该文件格式暂不支持或文件已损坏")
+
+
+_prewarmed = False
+
+
+def prewarm_libreoffice() -> None:
+    """启动后台预热 LibreOffice：冷启动首次转换比热路径慢 3 秒以上（实测 4.3s vs 1.0s）。
+
+    用一个内存里现造的最小 docx 跑一次真实转换，把进程依赖、字体缓存、用户配置
+    目录（file://DATA_DIR/.lo）全部踩热；幂等（只生效一次），失败只记日志不重试——
+    预热是纯优化，不能反过来影响服务可用性。在 lifespan 的守护线程里调用，
+    不阻塞启动；没有 libreoffice 的环境（宿主机跑单测）直接返回。
+    """
+    global _prewarmed
+    if _prewarmed or not shutil.which("libreoffice"):
+        return
+    _prewarmed = True
+    # 非阻塞：用户转换在跑就不预热（预热是纯优化，绝不让请求排队等它）
+    if not _lo_lock.acquire(blocking=False):
+        logging.info("已有 LibreOffice 转换在跑，跳过预热")
+        return
+    tmpdir = tempfile.mkdtemp(prefix="lo-prewarm-")
+    try:
+        docx = os.path.join(tmpdir, "warm.docx")
+        with zipfile.ZipFile(docx, "w") as z:
+            z.writestr("[Content_Types].xml",
+                       '<?xml version="1.0"?>'
+                       '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                       '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                       '<Default Extension="xml" ContentType="application/xml"/>'
+                       '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                       '</Types>')
+            z.writestr("_rels/.rels",
+                       '<?xml version="1.0"?>'
+                       '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                       '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                       '</Relationships>')
+            z.writestr("word/document.xml",
+                       '<?xml version="1.0"?>'
+                       '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                       '<w:body><w:p><w:r><w:t>warmup</w:t></w:r></w:p></w:body></w:document>')
+        prof = "file://" + os.path.join(DATA_DIR, ".lo")
+        _run(["libreoffice", "--headless", "--norestore",
+              "-env:UserInstallation=" + prof,
+              "--convert-to", "pdf", "--outdir", tmpdir, docx], timeout=180)
+        logging.info("LibreOffice 预热完成")
+    except Exception:
+        logging.info("LibreOffice 预热失败（不影响服务，首次转换会慢几秒）",
+                     exc_info=True)
+    finally:
+        _lo_lock.release()
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def page_box(paper: str) -> tuple[int, int]:
