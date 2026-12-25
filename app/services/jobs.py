@@ -3,6 +3,7 @@
 
 存储层已迁移到 SQLite（app.services.db），内存 _jobs dict 仅作运行时缓存。
 """
+import heapq
 import json
 import logging
 import os
@@ -32,6 +33,8 @@ _lock = threading.RLock()
 _jobs: dict[str, dict[str, Any]] = {}
 _queue: list[str] = []
 _storage_ready = False
+# 测试页生成串行化（内容固定，生成一次后复用）
+_testpage_lock = threading.Lock()
 
 
 def ensure_dirs() -> None:
@@ -107,11 +110,130 @@ def _cleanup_loop() -> None:
 
 
 def _update(job_id: str, **kw: Any) -> None:
+    """更新内存中的作业并持久化。
+
+    **SQLite 提交放在锁外**：每次状态变更（一个作业 4~5 次）都要建连接 + fsync，
+    旧实现持着全局 RLock 做磁盘 I/O，4 秒一次的 /api/state 轮询会在它后面排队，
+    反过来又拖慢打印状态推进。锁内只做内存 dict 更新与快照。
+    """
     with _lock:
         job = _jobs.get(job_id)
-        if job:
-            job.update(kw)
-            _save(job)
+        if not job:
+            return
+        job.update(kw)
+        snapshot = dict(job)
+    _save(snapshot)
+
+
+# 转换/打包/发送一条龙的单个作业处理（从 _worker 拆出来，便于直接单测）。
+def _process_job(job_id: str) -> None:
+    job = _jobs.get(job_id)
+    if not job:
+        return
+    _update(job_id, status="printing", message="正在生成打印数据…")
+    workdir = os.path.join(JOBS_DIR, job_id)
+    try:
+        try:
+            pdf = conversion.job_pdf(job, workdir)
+        except JobError:
+            raise                       # 中文说明直接给用户（如格式不支持）
+        except Exception:
+            traceback.print_exc()
+            raise JobError("文件转换失败，请确认文件格式是否受支持")
+
+        paper = job["paper"]
+        pages = conversion.resolve_pages(pdf, job.get("pages"))
+        # 页数/体积/磁盘闸门：必须在开始写光栅**之前**拦，否则 200 页的请求
+        # 会把 /data 写到满（光栅 A4 约 32.6 MB/页、A3 约 66 MB/页）。
+        count = pages[1] - pages[0] + 1 if pages else 1
+        conversion.check_print_budget(count, paper)
+
+        opts = {
+            "paper": paper,
+            "dpi": job["dpi"],
+            "copies": job["copies"],
+            "duplex": job["duplex"],
+            "fit": job["fit"],
+            "rotate": job.get("rotate", 0),
+            # 全局缩放也是预览的几何权威（meta.scale），旧实现没随任务传下去，
+            # 导致「预览缩到 80%」打印时却按 100% 出纸。
+            "scale": job.get("scale", 100),
+            "pages": pages,
+            "title": job["name"],
+            # 逐页设置随预览 meta 落到 job，打印时透传给渲染层，保证所见即所打。
+            # 旧记录无此键时为空 dict，pdf_to_raster 自动回退全局几何路径。
+            "per_page": job.get("per_page") or {},
+        }
+        raster = os.path.join(workdir, "page.raster")
+        kpsl = os.path.join(workdir, "job.kpsl")
+
+        _update(job_id, message="正在渲染页面…")
+        try:
+            conversion.pdf_to_raster(pdf, raster, opts)
+        except JobError:
+            raise
+        except Exception:
+            traceback.print_exc()
+            raise JobError("页面渲染失败，请稍后重试")
+
+        try:
+            patched = conversion.patch_raster_header(
+                raster, opts.get("duplex") in ("long", "short"),
+                opts.get("duplex") == "short")
+            # 页头修正失败不会报错，只会静默产出单面/错位的纸；用“改了几页”
+            # 与预期页数对账，几何/双面出问题时至少能在日志里看到信号。
+            if patched == 0:
+                log.warning("patch_raster_header 未定位到任何页头 (job=%s)", job_id)
+        except Exception:
+            traceback.print_exc()
+
+        _update(job_id, message="正在生成打印指令…")
+        try:
+            size = conversion.raster_to_kpsl(raster, kpsl, opts, job_id)
+        except Exception:
+            traceback.print_exc()
+            raise JobError("打印指令生成失败，请稍后重试")
+
+        _update(job_id, kpsl_size=size, message="正在发送到打印机…")
+        try:
+            # 流式发送：KPSL 可能到 GB 级，不再 f.read() 整份进内存
+            sending.send_file(kpsl)
+        except Exception:
+            traceback.print_exc()
+            raise JobError("发送失败：打印机未响应或未就绪，请检查打印机状态")
+
+        _update(job_id, status="done", message="已发送到打印机",
+                finished_ts=time.time())
+        for name in ("page.raster", "job.kpsl", "conv.pdf"):
+            p = os.path.join(workdir, name)
+            if os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
+    except JobError as exc:
+        _update(job_id, status="error", message=str(exc),
+                finished_ts=time.time())
+        _cleanup_partials(workdir)
+    except Exception:
+        traceback.print_exc()
+        _update(job_id, status="error", message="处理失败，请稍后重试",
+                finished_ts=time.time())
+        _cleanup_partials(workdir)
+
+
+def _cleanup_partials(workdir: str) -> None:
+    """失败后清掉转换/光栅中间产物：失败率最高的大文件不该占着盘到 KEEP_DAYS。"""
+    for name in ("page.raster", "job.kpsl", "conv.pdf", "merged.pdf"):
+        p = os.path.join(workdir, name)
+        if os.path.exists(p):
+            try:
+                os.unlink(p)
+            except Exception:
+                pass
+    for name in os.listdir(workdir) if os.path.isdir(workdir) else []:
+        if name.startswith("src") and os.path.isdir(os.path.join(workdir, name)):
+            shutil.rmtree(os.path.join(workdir, name), ignore_errors=True)
 
 
 def _worker() -> None:
@@ -123,92 +245,31 @@ def _worker() -> None:
         if job_id is None:
             time.sleep(0.5)
             continue
-        job = _jobs.get(job_id)
-        if not job:
-            continue
-        _update(job_id, status="printing", message="正在生成打印数据…")
-        workdir = os.path.join(JOBS_DIR, job_id)
         try:
-            try:
-                pdf = conversion.job_pdf(job, workdir)
-            except JobError:
-                raise                       # 中文说明直接给用户（如格式不支持）
-            except Exception:
-                traceback.print_exc()
-                raise JobError("文件转换失败，请确认文件格式是否受支持")
-
-            opts = {
-                "paper": job["paper"],
-                "dpi": job["dpi"],
-                "copies": job["copies"],
-                "duplex": job["duplex"],
-                "fit": job["fit"],
-                "rotate": job.get("rotate", 0),
-                "pages": conversion.resolve_pages(pdf, job.get("pages")),
-                "title": job["name"],
-                # 逐页设置随预览 meta 落到 job，打印时透传给渲染层，保证所见即所打。
-                # 旧记录无此键时为空 dict，pdf_to_raster 自动回退全局旋转路径。
-                "per_page": job.get("per_page") or {},
-            }
-            raster = os.path.join(workdir, "page.raster")
-            kpsl = os.path.join(workdir, "job.kpsl")
-
-            _update(job_id, message="正在渲染页面…")
-            try:
-                conversion.pdf_to_raster(pdf, raster, opts)
-            except Exception:
-                traceback.print_exc()
-                raise JobError("页面渲染失败，请稍后重试")
-
-            try:
-                patched = conversion.patch_raster_header(
-                    raster, opts.get("duplex") in ("long", "short"),
-                    opts.get("duplex") == "short")
-                # 页头修正失败不会报错，只会静默产出单面/错位的纸；用“改了几页”
-                # 与预期页数对账，几何/双面出问题时至少能在日志里看到信号。
-                if patched == 0:
-                    log.warning("patch_raster_header 未定位到任何页头 (job=%s)", job_id)
-            except Exception:
-                traceback.print_exc()
-
-            _update(job_id, message="正在生成打印指令…")
-            try:
-                size = conversion.raster_to_kpsl(raster, kpsl, opts, job_id)
-            except Exception:
-                traceback.print_exc()
-                raise JobError("打印指令生成失败，请稍后重试")
-
-            _update(job_id, kpsl_size=size, message="正在发送到打印机…")
-            try:
-                with open(kpsl, "rb") as f:
-                    sending.send_to_printer(f.read())
-            except Exception:
-                traceback.print_exc()
-                raise JobError("发送失败：打印机未响应或未就绪，请检查打印机状态")
-
-            _update(job_id, status="done", message="已发送到打印机",
-                    finished_ts=time.time())
-            for name in ("page.raster", "job.kpsl", "conv.pdf"):
-                p = os.path.join(workdir, name)
-                if os.path.exists(p):
-                    try:
-                        os.unlink(p)
-                    except Exception:
-                        pass
-        except JobError as exc:
-            _update(job_id, status="error", message=str(exc),
-                    finished_ts=time.time())
+            _process_job(job_id)
         except Exception:
+            # _process_job 自己已兜住所有异常；这里再兜一层只为不让后台线程退出
             traceback.print_exc()
-            _update(job_id, status="error", message="处理失败，请稍后重试",
-                    finished_ts=time.time())
 
 
 def _push_job(job: dict) -> dict:
+    """登记作业并排队（**校验 + 置 pending + 入队在同一临界区**）。
+
+    旧实现把「status 校验」放在 submit_print 里、把入队放在这里，两者跨锁：
+    双击「开始打印」时两个请求都过了 RecordConflict 守卫，同一 id 两次入队、
+    同一份文件打两遍（浪费纸，且历史只剩一条记录）。现在第二次推送会看到
+    status 已变成 pending，直接抛 RecordConflict。
+    """
     with _lock:
+        existing = _jobs.get(job["id"])
+        if existing is not None and job.get("id") in _queue:
+            raise RecordConflict("该任务已提交或已完成，请勿重复打印")
+        if existing is not None and existing.get("status") not in ("unprinted", "error"):
+            raise RecordConflict("该任务已提交或已完成，请勿重复打印")
         _jobs[job["id"]] = job
         _queue.append(job["id"])
-        _save(job)
+        snapshot = dict(job)
+    _save(snapshot)
     return job
 
 
@@ -232,12 +293,21 @@ def enqueue(job: dict,
 
 
 def make_test_pdf() -> str:
-    """生成双面测试页 PDF，返回固定路径 test.pdf。"""
+    """生成双面测试页 PDF，返回路径（已存在则直接复用）。
+
+    测试页内容是写死的，没必要每次 /api/test 都重跑一次 gs；更关键的是旧实现
+    固用同一个 ``JOBS_DIR/testpage`` 目录，两个并发请求会同时重写 test.pdf，
+    后一个作业可能读到半成品。现在生成加锁、内容缓存，作业各自拷一份到自己的目录。
+    """
     workdir = os.path.join(JOBS_DIR, "testpage")
-    os.makedirs(workdir, exist_ok=True)
-    ps = os.path.join(workdir, "test.ps")
-    with open(ps, "w") as f:
-        f.write("""%!PS
+    with _testpage_lock:
+        out = os.path.join(workdir, "test.pdf")
+        if os.path.isfile(out) and os.path.getsize(out) > 0:
+            return out
+        os.makedirs(workdir, exist_ok=True)
+        ps = os.path.join(workdir, "test.ps")
+        with open(ps, "w") as f:
+            f.write("""%!PS
 /Helvetica-Bold findfont 30 scalefont setfont
 72 740 moveto (TASKalfa 2011 PRINT TEST) show
 /Helvetica findfont 14 scalefont setfont
@@ -253,10 +323,9 @@ showpage
 72 700 moveto (Duplex test page) show
 showpage
 """)
-    out = os.path.join(workdir, "test.pdf")
-    conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
-                     "-sOutputFile=" + out, ps])
-    return out
+        conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+                         "-sOutputFile=" + out, ps])
+        return out
 
 
 STATUS_TEXT = {
@@ -308,17 +377,18 @@ def job_view(job: dict) -> dict:
 def list_jobs(limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
     """按创建时间倒序返回作业列表（可截断/分页），供 /api/state、/api/jobs 查询。
 
-    ``limit`` 为 ``None`` 时返回全部（``[:None]`` 即不截断）；``offset`` 用于分页。
-    数据源是内存索引 _jobs（启动时从 SQLite 全量载入），排序在内存完成，
-    因此分页不会反复查库。
+    两个性能点（历史记录永久保留，_jobs 会随年份线性增长）：
+    1. **排序在锁外**：只在锁内拷一份 list（快照），持锁时间与记录数无关；
+    2. **小 limit 用 heapq.nlargest**（O(n log k)：/api/state 每 4 秒轮询只要 30 条，
+       不必把几千条全排一遍）。
     """
     with _lock:
-        ordered = sorted(
-            _jobs.values(), key=lambda j: j.get("created_ts", 0), reverse=True
-        )
+        snapshot = list(_jobs.values())
     start = max(0, offset)
     if limit is None:
-        return ordered[start:]
+        return sorted(snapshot, key=lambda j: j.get("created_ts", 0), reverse=True)[start:]
+    want = start + max(0, limit)
+    ordered = heapq.nlargest(want, snapshot, key=lambda j: j.get("created_ts", 0))
     return ordered[start:start + max(0, limit)]
 
 
@@ -378,6 +448,7 @@ def submit_print(
             raise RecordConflict("该任务已提交或已完成，请勿重复打印")
     paper = fields.get("paper") if fields.get("paper") in PAPERS else "A4"
     fit = fields.get("fit") in ("1", "true", "on")
+    scale = conversion.coerce_scale(fields.get("scale", 100))
     pages = conversion.parse_pages(fields.get("pages"))
     copies = conversion.parse_copies(fields.get("copies"))
     # rotate: 仅接受 0/90/180/270，非法值归零
@@ -405,6 +476,10 @@ def submit_print(
                 paper = meta["paper"]
             if "fit" in meta:
                 fit = bool(meta["fit"])
+            # 全局缩放同属几何权威（预览按 meta.scale 渲染），旧实现没带下来，
+            # 导致「预览缩到 80%」打印时按 100% 出纸。
+            if "scale" in meta:
+                scale = conversion.coerce_scale(meta["scale"], scale)
             if "rotate" in meta:
                 mr = meta["rotate"]
                 if mr in (0, 90, 180, 270):
@@ -427,6 +502,20 @@ def submit_print(
             log.warning("预览 meta 解析失败 token=%s，几何参数回退默认值",
                         token, exc_info=True)
         name = name or "打印预览.pdf"
+        # token 路径的 PDF 已存在，这里廉价地先卡一道页数/体积：失败就不入队，
+        # 比等到 worker 里再报错快，也免得库里多一条 error 记录。
+        # 必须放在 meta 解析的 try **之外**：那段 except 会把任何异常当成
+        # “meta 损坏”吞成 warning，预算报错被吞掉就白卡了。
+        # 页数未知（没缓存页数且 pdfinfo 不可用）时不在这里卡——worker 里一定会再卡一次。
+        if pages:
+            conversion.check_print_budget(max(1, pages[1] - pages[0] + 1), paper)
+        else:
+            try:
+                count = conversion.pdf_page_count(os.path.join(pdir, "job.pdf"))
+            except Exception:
+                count = 0
+            if count > 0:
+                conversion.check_print_budget(count, paper)
     job = {
         "id": job_id or uuid.uuid4().hex[:8],
         "name": name or "未命名文件",
@@ -438,6 +527,7 @@ def submit_print(
         "paper": paper,
         "dpi": RASTER_DPI,
         "fit": fit,
+        "scale": scale,
         "rotate": rotate,
         "pages": pages,
         "per_page": per_page,
@@ -577,12 +667,14 @@ def submit_test(ip: str) -> dict[str, Any]:
     """生成测试页作业并排入队列，返回作业（旧 ``_handle_test`` 语义平移）。
 
     生成失败（如 ghostscript 缺失）不捕获，交由调用方转 500。
+    测试页 PDF 拷进作业自己的目录：不再让多个作业共用 testpage/test.pdf
+    （并发时一个在重写、另一个正在读）。
     """
-    pdf = make_test_pdf()
+    src = make_test_pdf()
     job = {
         "id": "test-" + uuid.uuid4().hex[:6],
         "name": "测试页.pdf",
-        "size": os.path.getsize(pdf),
+        "size": os.path.getsize(src),
         "copies": 1,
         "duplex": "long",
         "paper": "A4",
@@ -594,7 +686,9 @@ def submit_test(ip: str) -> dict[str, Any]:
         "client_ip": ip,
         "created_ts": time.time(),
     }
-    with open(pdf, "rb") as f:
-        payload = f.read()
-    enqueue(job, [("test.pdf", payload)])
-    return job
+    workdir = os.path.join(JOBS_DIR, job["id"])
+    os.makedirs(workdir, exist_ok=True)
+    shutil.copyfile(src, os.path.join(workdir, "job.pdf"))
+    job["files"] = ["job.pdf"]
+    job["file"] = "job.pdf"
+    return _push_job(job)

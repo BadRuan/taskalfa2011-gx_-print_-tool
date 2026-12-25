@@ -62,6 +62,18 @@ IMAGEABLE: dict[str, tuple[int, int]] = {
 # 不可打印边距（仅用于非缩放时的 PageOffset 居中裁边）
 PAGE_MARGIN: tuple[int, int] = (12, 10)
 
+# 单次打印的硬上限：打印链路会把整份文档先写成 CUPS 光栅（再转 KPSL），
+# A4@600dpi 8bpc 灰度约 32.6 MB/页、A3 约 66 MB/页——几百页就能把 /data 写满。
+# 上限做成环境变量是因为「多大算大」取决于部署机器的磁盘，而不是代码。
+MAX_PRINT_PAGES: int = int(os.environ.get("MAX_PRINT_PAGES", "200"))
+MAX_RASTER_BYTES: int = int(os.environ.get("MAX_RASTER_BYTES", str(2 * 1024 ** 3)))
+
+# 画面上限：多帧图片（多页 TIFF/GIF）以前只按**单帧**像素控总量，
+# 帧数不限 → 300 MB 上传额度内就能把内存吃干。现在同时限制帧数与累计像素。
+MAX_IMAGE_FRAMES: int = int(os.environ.get("MAX_IMAGE_FRAMES", "50"))
+MAX_IMAGE_TOTAL_PIXELS: int = int(
+    os.environ.get("MAX_IMAGE_TOTAL_PIXELS", str(200_000_000)))
+
 # 打印机物理分辨率 600x600；不要用 300/1200——滤镜会按 PPD 默认值解释，
 # 光栅分辨率与它声明的分辨率不一致时几何会整体错位。
 RASTER_DPI: int = 600
