@@ -16,8 +16,16 @@
 - `per_page` 落库（`jobs.per_page`，JSON 文本）：此前逐页旋转/缩放只存在于内存与预览 `meta.json`，重启后从 SQLite 恢复的记录没有这项设置。
 - 错误响应体新增机器可读 `code` 字段：`{"error": "中文说明", "code": "preview_expired"}`。客户端不再靠中文文案分支（文案一改就静默失效）。已登记：`bad_request` / `payload_too_large` / `preview_invalid` / `preview_expired` / `record_not_found` / `record_conflict` / `not_found` / `busy` / `internal_error`，清单见 `app/errors.py` 表头。
 - 测试：老库补列迁移、`per_page` 往返读写、错误码 6 种、token 打印后的上传清理，共 5 条新回归用例。
+- 公文常用字体随镜像安装：`fonts/` 目录 11 款（方正小标宋/大标宋/仿宋_GBK/黑体_GBK/楷体_GBK/隶二/启体、仿宋_GB2312、楷体_GB2312、华文中宋）COPY 进 `/usr/share/fonts/ziti`，构建期 `fc-cache`；docx 引用的真名（含中文名）直接命中，转换出的 PDF 按真名嵌入字体（pdffonts 验证）。
+- `fonts/69-ziti.conf` fontconfig 别名：宋体/SimSun/新宋体 → Noto Serif CJK SC（新增安装 `google-noto-serif-cjk-fonts`），黑体/SimHei → 方正黑体，楷体/KaiTi/华文楷体 → 楷体_GB2312，仿宋/FangSong/华文仿宋 → 仿宋_GB2312，微软雅黑/等线 → Noto Sans CJK SC，隶书 → 方正隶二；此前这些名字全部被 LibreOffice 静默替换成 Noto Sans，公文版式失真。
+- LibreOffice 启动预热 `conversion.prewarm_libreoffice()`：lifespan 后台线程用最小 docx 跑一次真实转换，把冷启动踩热（实测冷 4.3s vs 热 1.0s）；幂等、无 LO 环境秒回、失败只记日志。
+- 测试：预览批量分组/批量与逐页字节一致/per_page 分段、LO 预热幂等、字体 conf 静态检查与 Dockerfile 字体安装防回归，共 8 条新用例。
 
 ### Changed
+
+- **预览渲染改为批量**：旧实现每页起一个 gs 进程并用 `-dFirstPage=N -dLastPage=N` 单页渲染，每个进程重新解析整份 PDF（12 页文档解析 12 遍）；现由 `preview.group_runs` 把 effective 参数相同的连续页合并为一次 gs 调用（`%d` 输出再改名为绝对页号），12 页合成文档 1.50s → 0.57s 且输出字节一致，端到端 `POST /api/preview` 12 页 PDF 0.89s；有 per_page 逐页差异时按差异边界分段、段内仍批量，WYSIWYG 语义不变。
+- `POST /api/preview` 的预览生成与记录建档并行：`build_preview` 与 `submit_preview_job` 目录/数据互不相干，改 `asyncio.gather` 并发跑线程池，大文件省一次串行落盘；失败语义不变（任一 JobError 原样上浮）。
+- 预览缩略图 `loading="lazy" decoding="async"`、大图 `decoding="async"`（前端）：多页文档展开时视口外图片不再与首屏争带宽，解码不阻塞主线程。
 
 - `PRAGMA journal_mode=WAL` 只在 `init_db()` 设一次，不再每条连接都执行：WAL 是库文件级持久设置，原来等于每次连接都发起一次写事务。
 - `init_db()` 增加老库补列（`ALTER TABLE ... ADD COLUMN`）：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，v2.0.2 时期建的 `jobs.db` 若缺 `per_page`，升级后写记录会直接 `no column named per_page` 而整条存不进去。

@@ -49,6 +49,8 @@ app/main.py                   # FastAPI 应用装配：路由挂载、错误转�
 app/routers/                  # HTTP 层：health / state / jobs / print / preview（旧 server.py 的 do_GET/do_POST 分支）
 app/services/                 # 业务层：conversion(转换+栅格+KPSL) / jobs(作业与队列) / db(SQLite) / preview / printer(SNMP) / sending(9100)
 app/deps.py, schemas.py, config.py, errors.py   # 依赖注入、wire 序列化、常量配置、错误类型
+fonts/                        # 公文常用字体（11 款）+ 69-ziti.conf Windows 字体名别名，
+                              #   随镜像 COPY 到 /usr/share/fonts/ziti（见 fonts/README.md）
 rastertokpsl_A3               # 京瓷官方滤镜（ELF x86-64，217KB）
 kyocera_linuxdrv_..._v8.1305.zip  # 官方驱动包（PPD + 滤镜 + 安装脚本，逆向依据）
 技术档案.md                    # ★ 全部技术结论、公式、踩坑清单
