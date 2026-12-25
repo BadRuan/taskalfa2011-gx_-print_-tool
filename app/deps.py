@@ -51,7 +51,22 @@ def reported_ip(fields: dict[str, str], request: Request) -> str:
 
 
 async def read_upload(request: Request) -> tuple[dict[str, str], list[tuple[str, bytes]]]:
-    """解析 multipart 上传：字段值 .strip()，任意带 filename 的 part 算文件（文件名原文）。"""
+    """解析 multipart 上传：字段值 .strip()，任意带 filename 的 part 算文件（文件名原文）。
+
+    体积检查分两层：
+      1. 请求头层的 Content-Length（快速拒绝，避免开始读巨型请求体）；
+      2. 读流时的累计字节数（防 chunked 编码或无/伪 Content-Length 绕过第一层）。
+    以前只做第 1 层，chunked 请求可以直接绕过 300MB 上限。
+    """
+    # chunked 编码没有可信的总长度，无法预先做体积判断。生产路径上 nginx
+    # （client_max_body_size 300m）已拦一层，但直连后端时就是一个缺口，
+    # 所以这里直接拒绝——本项目所有上传都来自浏览器表单，不会用 chunked。
+    transfer_encoding = (request.headers.get("transfer-encoding") or "").lower()
+    if "chunked" in transfer_encoding:
+        raise JobError(
+            "不支持分块上传（Transfer-Encoding: chunked），请带上 Content-Length 重试"
+        )
+
     try:
         length = int(request.headers.get("content-length") or "")
     except ValueError:
@@ -60,18 +75,33 @@ async def read_upload(request: Request) -> tuple[dict[str, str], list[tuple[str,
         raise JobError("请求头 Content-Length 不合法")
     if length > MAX_UPLOAD:
         raise PayloadTooLarge("文件超过 300 MB 上限")
+
     form = await request.form()
     fields: dict[str, str] = {}
     files: list[tuple[str, bytes]] = []
+    # 第二层：实际读出的字节数。Content-Length 与实际 body 不符时（伪造头），
+    # 累计值一旦越限立刻中断，不等到整个请求体读完。
+    total = 0
+
+    def _charge(n: int) -> None:
+        nonlocal total
+        total += n
+        if total > MAX_UPLOAD:
+            raise PayloadTooLarge("文件超过 300 MB 上限")
+
     for name, value in form.multi_items():
         filename = getattr(value, "filename", None)
         if filename:
-            files.append((filename, await value.read()))
+            payload = await value.read()
             await value.close()          # UploadFile 自带 SpooledTemporaryFile，读完即关
+            _charge(len(payload))
+            files.append((filename, payload))
         elif name:
             if isinstance(value, str):
                 fields[name] = value.strip()
             else:
-                fields[name] = (await value.read()).decode("utf-8", "replace").strip()
+                payload = await value.read()
                 await value.close()
+                _charge(len(payload))
+                fields[name] = payload.decode("utf-8", "replace").strip()
     return fields, files

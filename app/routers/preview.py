@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
-from starlette.responses import JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 
 from app import deps
 from app.config import PAPERS
@@ -57,18 +57,21 @@ def _parse_per_page(raw: str | None) -> dict[str, dict[str, Any]]:
 
 @router.get("/api/preview/{token}/{name}")
 def preview_page(token: str, name: str) -> Response:
-    """返回某页预览 PNG；token 或文件不合法 / 缺失返回 404 预览不存在。"""
+    """返回某页预览 PNG；token 或文件不合法 / 缺失返回 404 预览不存在。
+
+    用 FileResponse 直接逗流发送，不把整张 PNG 读进内存：预览图单页可达几百 KB，
+    并发轮询轮播时逐个 read() 会白白揩一份拷贝（且开的是同步 def，跑在线程池）。
+    """
     if not re.match(r"^[0-9a-f]{8,32}$", token):
         return JSONResponse(_NOT_FOUND, status_code=404)
+    # basename 后仍要拒绝路径分隔与隐藏文件，防止 token 拼接穿过目录
     safe_name = os.path.basename(name)
-    if not safe_name.endswith(".png"):
+    if not safe_name.endswith(".png") or safe_name.startswith("."):
         return JSONResponse(_NOT_FOUND, status_code=404)
     fp = os.path.join(preview.PREVIEW_DIR, token, safe_name)
     if not os.path.isfile(fp):
         return JSONResponse(_NOT_FOUND, status_code=404)
-    with open(fp, "rb") as f:
-        data = f.read()
-    return Response(data, media_type="image/png")
+    return FileResponse(fp, media_type="image/png")
 
 
 @router.post("/api/preview", dependencies=[Depends(deps.post_slot)])

@@ -1,0 +1,49 @@
+# 后端持续集成（Gitee Go 流水线 + 通用 GitHub Actions 语法兜底）
+#
+# 说明：本文件同时被 Gitee Go（.workflow/）与 GitHub Actions（.github/workflows/）
+# 识别。若某平台对字段不兼容，以 `make test` 的本地等价命令为准：
+#   DATA_DIR=/tmp/ci python -m unittest discover -s tests -t .
+#
+# 为什么要 CI：本次迭代的回归用例（白名单、损坏图片、分页、chunked 拒绝）
+# 此前只能靠人工执行，容易在后续改动中被悄悄打破。
+
+name: backend-ci
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装依赖（清华镜像加速）
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt \
+            -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+      - name: 安装测试所需的系统工具（gs / pdfinfo / libreoffice）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ghostscript poppler-utils libreoffice-writer \
+            libreoffice-calc libreoffice-impress
+
+      - name: 单元与接口测试
+        run: |
+          export DATA_DIR="$(mktemp -d)"
+          python -m unittest discover -s tests -t . -v
+
+      - name: 语法检查
+        run: python -m compileall -q app

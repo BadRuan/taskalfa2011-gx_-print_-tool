@@ -114,6 +114,25 @@ podman-compose up -d
 OCI 格式构建会**静默忽略 Dockerfile 的 HEALTHCHECK**（项目自述限制）。先用 `podman build --format docker`
 预构建、`up` 直接引用镜像，健康检查才生效。
 
+### ⚠️ compose 的 build.context 为什么用 `${WORKSPACE_DIR}` 而不是 `..`
+
+实测坑（2026-12-25）：**podman-compose 通过根目录软链调用时，会把`软链所在目录的上一级`当成
+基准目录**——软链在 `print_server/`，它却把 `dev_project/` 当基准，导致 `context: ..` 多退一层，构建报：
+
+```
+OSError: Dockerfile not found in .../dev_project/taskalfa-print/Dockerfile
+```
+
+而在 `taskalfa-print/` 内直接调用时 `..` 又是对的——两种调用方式冲突。因此 `docker-compose.yml` 改用
+显式变量，默认值即当前部署的绝对路径（变量插值的结果**不会**再被拼接基准目录，两种调用方式行为一致）：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `WORKSPACE_DIR` | `/home/ruanfumin/Documents/dev_project/print_server` | 工作区根（两个仓库的共同上级）。换机器/换用户名时覆盖它，或直接改 compose 里的默认值 |
+
+> 注意 `context` 必须指向**各自仓库目录**（`${WORKSPACE_DIR}/taskalfa-print`、`${WORKSPACE_DIR}/print_vue`），
+> 不是工作区根：两个 Dockerfile 的 `COPY` 路径（`app/`、`requirements.txt`、`rastertokpsl_A3`）都是相对于仓库根的。
+
 **国内网络说明**（2026-11-30 实装）：
 - 后端镜像：基础镜像 `quay.io/fedora/fedora`（quay 国内可达）；Dockerfile 内已把 dnf 源替换为中科大 USTC（`mirrors.ustc.edu.cn/fedora/…`，注意 USTC 布局**没有** `/linux` 段）并禁用 metalink / cisco-openh264。
 - 前端镜像：基础镜像走 `docker.1ms.run` 加速站（`docker.1ms.run/library/node:24-alpine`、`docker.1ms.run/library/nginx:stable-alpine`）；npm 依赖走 `registry.npmmirror.com`（Dockerfile 内已写）。
@@ -144,12 +163,16 @@ podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据�
 |---|---|---|
 | `PRINTER_IP` | `192.168.0.199` | 打印机 IP（compose 里 print-backend 的 environment） |
 | `PRINTER_PORT` | `9100` | 打印机数据端口 |
-| `WEB_PORT` | `8088` | **宿主**发布端口（print-web 的 `${WEB_PORT:-8088}:80`），起栈时以环境变量传入 |
+| `WEB_PORT` | `8088` | **宿主**发布端口（print-web 的 `${WEB_PORT:-8088}:80`），起栈时以环境变量传入。与容器内监听端口 `8080` 是两回事，后者固定不改 |
 | `TZ` | `Asia/Shanghai` | 时区（任务列表的打印时间按它显示） |
 | `DATA_DIR` | `/data` | 容器内数据目录，必须与挂载点一致，**不要改** |
 | `KEEP_DAYS` | `30` | 原始上传文件保留天数；超期只回收作业目录中的文件，历史记录长期保存在数据库 |
+| `DATA_HOST_DIR` | `/home/ruanfumin/Documents/Docker/tasklafa_print/data` | **宿主**数据目录（compose 变量），换机器/换用户时用它覆盖挂载源 |
+| `WORKSPACE_DIR` | `/home/ruanfumin/Documents/dev_project/print_server` | **工作区根**（两个仓库的共同上级），决定 compose 的 `build.context`；换机器时覆盖实现可移植 |
 
-换打印机/换网络改 `docker-compose.yml` 里 print-backend 的 `PRINTER_IP`/`PRINTER_PORT`，然后 `podman-compose up -d`。
+换打印机/换网络改 `docker-compose.yml` 里 print-backend 的 `PRINTER_IP`/`PRINTER_PORT`（现支持环境变量覆盖：`PRINTER_IP=10.0.0.5 podman-compose up -d`），或者直接改文件，然后 `podman-compose up -d`。
+
+换机器/换用户名：`docker-compose.yml` 的 `build.context` 已改为相对路径（`..` / `../print_vue`），不再写死绝对路径；只有数据目录挂载源需要 `DATA_HOST_DIR=<你的路径>` 覆盖。
 
 上传文件后即生成一条「未打印」记录，打印时就地流转为「已打印 / 失败」，历史长期保留；超过 `KEEP_DAYS` 的原始文件会被回收，记录本身不删除。
 

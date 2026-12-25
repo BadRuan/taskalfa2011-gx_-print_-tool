@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """FastAPI 应用装配：挂路由、错误转换、访问日志降噪、后台守护线程（旧 app/server.py 收口）。"""
 import logging
+import re
 import threading
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable
@@ -24,18 +25,35 @@ def should_suppress(path: str, code: int | None) -> bool:
     return path in ("/api/state", "/api/health") and code is not None and code < 400
 
 
+# uvicorn 的 access 日志模板固定为：
+#   '%s - "%s %s HTTP/%s" %d'
+# （客户端地址、方法、路径、HTTP 版本、状态码）。我们用正则匹配**渲染后的消息**，
+# 不依赖 record.args 的下标位置：旧实现取 args[2]/args[4]，一旦 uvicorn 调整
+# 日志模板或参数顺序，过滤器就会静默失效（不报错、只是日志开始刷屏）。
+# 分组：1=方法，2=路径，3=状态码。
+_ACCESS_RE = re.compile(r'"(\w+) (\S+) HTTP/[\d.]+" (\d{3})')
+
+
+def parse_access_line(message: str) -> tuple[str, int] | None:
+    """从 access 日志消息里解析 (path, status)；无法解析返回 None。"""
+    m = _ACCESS_RE.search(message)
+    if not m:
+        return None
+    return m.group(2).split("?")[0], int(m.group(3))
+
+
 class PollNoiseFilter(logging.Filter):
     """uvicorn.access 过滤器：丢弃轮询端点（state/health）成功的访问日志。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            args = record.args
-            if args and len(args) >= 5:
-                path = str(args[2]).split("?")[0]
-                return not should_suppress(path, int(args[4]))
+            parsed = parse_access_line(record.getMessage())
+            if parsed is None:
+                return True
+            return not should_suppress(*parsed)
         except Exception:
-            pass
-        return True
+            # 任何意外都放行日志：宁可多打日志，也不要吞掉真正的访问记录
+            return True
 
 
 def _install_log_filter() -> None:
@@ -47,7 +65,12 @@ def _install_log_filter() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """启动三条后台守护线程（旧 main() 的 worker/status/cleanup 循环）。"""
+    """启动：初始化存储（建目录/建库/恢复作业）+ 起三条后台守护线程。
+
+    存储初始化以前藏在 jobs.py 的模块导入期，导致任何 import app.services.jobs
+    都要求 DATA_DIR 可写；放回这里即可，与后台线程一起作为“服务启动”的一部分。
+    """
+    jobs_service.init_storage()
     for target in (jobs_service._worker, printer_service._status_loop, jobs_service._cleanup_loop):
         threading.Thread(target=target, daemon=True, name=target.__name__).start()
     yield

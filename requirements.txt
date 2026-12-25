@@ -1,0 +1,17 @@
+# Python 运行时依赖（镜像内 pip 安装用）。
+#
+# 为什么要有这个文件：此前依赖只写在 Dockerfile 的一行 `pip install fastapi uvicorn[standard]
+# pydantic python-multipart` 里，**没有任何版本约束**——任何一次镜像重建都可能装到不兼容的
+# 新主版本，而问题会以「昨天还好好的」的形式出现在运行时。
+#
+# 版本策略：
+#   - 用 >= + < 的次版本区间（不是 ==），既能拿到安全补丁，又不会被主版本变更突袭；
+#   - 下限取当前实测通过的版本（生产与 .venv 一致），上限锁定下一个主版本；
+#   - 升级时先在本机跑 `python -m unittest discover -s tests -t .`，全绿再放宽上限。
+#
+# 注意：fastapi / starlette / pydantic 之间有联动约束，改其中一个务必一起验证。
+fastapi>=0.165.0,<1.0
+starlette>=1.10.0,<2.0
+pydantic>=2.14.0,<3.0
+uvicorn[standard]>=0.55.0,<1.0
+python-multipart>=0.0.34,<1.0

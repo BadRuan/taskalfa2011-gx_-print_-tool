@@ -1,4 +1,4 @@
-# 构建上下文只保留镜像真正需要的：Dockerfile 只 COPY app/ 与 rastertokpsl_A3
+# 构建上下文只保留镜像真正需要的：Dockerfile 只 COPY app/、requirements.txt 与 rastertokpsl_A3
 .git
 *.md
 capture_proxy.py

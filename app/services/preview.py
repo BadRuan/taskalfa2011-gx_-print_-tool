@@ -17,7 +17,14 @@ PREVIEW_MAX_PAGES = 12      # 预览最多渲染多少页
 PREVIEW_DPI = 120
 PREVIEW_KEEP_HOURS = 24
 
-os.makedirs(PREVIEW_DIR, exist_ok=True)
+
+def ensure_dirs() -> None:
+    """确保预览目录存在（幂等）。
+
+    以前这里在模块导入时就 makedirs，导入一个纯函数也要求 DATA_DIR 可写。
+    现在由写入点（build_preview）与启动流程各自按需调用。
+    """
+    os.makedirs(PREVIEW_DIR, exist_ok=True)
 
 
 def meta_for_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
@@ -62,6 +69,7 @@ def build_preview(upload_parts: list[tuple[str, bytes]],
     渲染每页时用 meta_for_page 取 effective 参数，保证 WYSIWYG。
     """
     token = uuid.uuid4().hex[:16]
+    ensure_dirs()
     workdir = os.path.join(PREVIEW_DIR, token)
     os.makedirs(workdir, exist_ok=True)
     names = []

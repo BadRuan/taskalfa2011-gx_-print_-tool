@@ -58,10 +58,13 @@ RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https:/
     && rm -rf /var/cache/dnf
 
 # FastAPI + uvicorn（Fedora 仓库无此包，pip 走清华 TUNA 镜像加速）
+# 依赖清单与版本区间集中到 requirements.txt，避免镜像重建时无约束拉到不兼容新版本。
+COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --break-system-packages \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
     --trusted-host pypi.tuna.tsinghua.edu.cn \
-    fastapi uvicorn[standard] pydantic python-multipart
+    -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
 
 WORKDIR /app
 
@@ -75,10 +78,12 @@ RUN mkdir -p /data/jobs
 
 EXPOSE 8080
 
-# 健康检查跟随 WEB_PORT（默认 8080），与服务端读取逻辑一致。
+# 健康检查探容器内固定的 8080（与 ENTRYPOINT 一致）。
+# 不要改成读 WEB_PORT：那是 compose 的**宿主**发布端口，与容器内监听端口无关，
+# 一旦宿主传了别的值就会让容器永久 unhealthy。
 # 注意：podman build 默认 OCI 格式会忽略 HEALTHCHECK，构建时需 --format docker。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python3 -c "import os,urllib.request as u; u.urlopen('http://127.0.0.1:%s/api/health' % os.environ.get('WEB_PORT', '8080'), timeout=4)"
+    CMD python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/api/health', timeout=4)"
 
 # 容器内以 root 运行：rootless podman 会把它映射回宿主 uid 1000，
 # 才能写入宿主持久化目录 /data（改非 root 会 PermissionError，勿动）

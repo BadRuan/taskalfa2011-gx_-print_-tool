@@ -1,18 +1,48 @@
+# TASKalfa 打印服务 · 双服务编排（print-backend + print-web）
+#
+# 起栈：在**工作区根目录**（本文件软链所在处）执行 `podman-compose up -d`
+# 构建：先用 `podman build --format docker --http-proxy=false` 预构建两个镜像
+#       （OCI 格式构建会静默忽略 HEALTHCHECK，详见 README「一键部署」）
+#
+# ⚠️ 关于 build.context 为什么用变量而不是 `..`
+#   podman-compose 在**通过根目录软链**调用时，会把软链所在目录的**上一级**
+#   当成基准目录（实测：软链在 print_server/，却把 dev_project/ 当基准），
+#   导致 `context: ..` 多退一层、build 报
+#   `OSError: Dockerfile not found in .../dev_project/taskalfa-print/Dockerfile`。
+#   而直接在 taskalfa-print/ 内调用时 `..` 又是对的——两种调用方式冲突。
+#   因此改用显式变量，默认值即当前部署的绝对路径；变量插值的结果**不再**
+#   被 podman-compose 拼接基准目录，两种调用方式行为一致。
+#
+#   换机器/换用户名时，二选一：
+#     a) 设环境变量：WORKSPACE_DIR=/your/path/to/print_server podman-compose up -d
+#     b) 直接改下面两处默认值
+#
+#   注意 context 必须指向**各自仓库目录**（不是工作区根）：两个 Dockerfile 的
+#   COPY 路径（app/、requirements.txt、rastertokpsl_A3）都是相对于仓库根的。
 services:
   print-backend:
     image: tasklafa-print-backend:latest
-    build: /home/ruanfumin/Documents/dev_project/print_server/taskalfa-print
+    build:
+      context: ${WORKSPACE_DIR:-/home/ruanfumin/Documents/dev_project/print_server}/taskalfa-print
+      dockerfile: Dockerfile
     container_name: print-backend
     restart: unless-stopped
     environment:
       TZ: Asia/Shanghai
-      PRINTER_IP: 192.168.0.199
-      PRINTER_PORT: "9100"
+      PRINTER_IP: ${PRINTER_IP:-192.168.0.199}
+      PRINTER_PORT: ${PRINTER_PORT:-9100}
+      # 容器内监听端口固定 8080，不在这里透传 WEB_PORT（那是宿主发布端口）
     volumes:
-      - /home/ruanfumin/Documents/Docker/tasklafa_print/data:/data:Z
+      # 数据目录：宿主路径可用 DATA_HOST_DIR 覆盖，默认沿用既有部署位置。
+      # ⚠️ 挂载源在创建容器时写死，移动数据后需改这里再 up -d 重建容器。
+      - ${DATA_HOST_DIR:-/home/ruanfumin/Documents/Docker/tasklafa_print/data}:/data:Z
+
   print-web:
     image: tasklafa-print-web:latest
-    build: /home/ruanfumin/Documents/dev_project/print_server/print_vue
+    build:
+      context: ${WORKSPACE_DIR:-/home/ruanfumin/Documents/dev_project/print_server}/print_vue
+      dockerfile: Dockerfile
+    container_name: print-web
     ports:
       - "${WEB_PORT:-8088}:80"
     depends_on:
