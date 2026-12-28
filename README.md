@@ -249,6 +249,7 @@ cd ~/Documents/print_server && podman-compose up -d
 | 上传 docx 字体仍不对（升级到老镜像之前的部署后） | `/data/.lo` 是加字体前创建的 LibreOffice 用户配置，缓存了旧字体列表 → `rm -rf /data/.lo` 后 `podman-compose up -d` 重启容器 |
 | 页面打不开 8088 | 容器没起来（`podman-compose ps`）/ 防火墙没放行 8088 / `WEB_PORT` 与映射端口不一致 |
 | 状态卡显示打印机离线 | `PRINTER_IP` 是否正确、9100/161 出向是否通、打印机是否休眠或无纸 |
+| 页面能打开但什么都不能做（F12 里 `/api/*` 全是 **502**） | 后端容器重启/重建后换了 IP（实测 `10.89.1.2` → `10.89.1.4`），而 nginx 对字面上游名只在**启动时**解析一次 → 重启 `print-web` 即恢复；前端 **v2.11.1** 起已改为变量式上游 + 启动时从 `/etc/resolv.conf` 生成 resolver（`valid=5s`），后端换 IP 最多 5 秒自愈，无需再重启前端 |
 | 构建时拉不到基础镜像 / dnf 源 404 | 本环境 `docker.io` 不可达，基础镜像走 `quay.io` 与 `docker.1ms.run`（Dockerfile 已写）；dnf 源是 USTC，若再 404 先 `curl` 验证 repomd.xml 真实路径再改 sed |
 
 ## Web 前端（print_vue 仓库，三页）
