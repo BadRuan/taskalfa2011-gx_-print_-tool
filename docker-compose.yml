@@ -44,7 +44,9 @@ services:
       dockerfile: Dockerfile
     container_name: print-web
     ports:
-      - "${WEB_PORT:-8088}:80"
+      # 容器内以非 root 的 nginx 用户跑（听不了 80），固定听 8080；这里只映射宿主端口。
+      # 改 WEB_PORT 只影响宿主侧访问入口，不动容器内端口。
+      - "${WEB_PORT:-8088}:8080"
     depends_on:
       - print-backend
     restart: unless-stopped
