@@ -155,6 +155,9 @@ def _process_job(job_id: str) -> None:
             "duplex": job["duplex"],
             "fit": job["fit"],
             "rotate": job.get("rotate", 0),
+            # 旋转后撑满（False，默认）/ 缩到纸张内（True）：决定设备盒是否换向，
+            # 必须随作业传下去，否则预览是横向 100%、出纸却是竖版 71%。
+            "rotate_shrink": bool(job.get("rotate_shrink")),
             # 全局缩放也是预览的几何权威（meta.scale），旧实现没随任务传下去，
             # 导致「预览缩到 80%」打印时却按 100% 出纸。
             "scale": job.get("scale") or 100,
@@ -517,6 +520,8 @@ def submit_print(
     paper = fields.get("paper") if fields.get("paper") in PAPERS else "A4"
     fit = fields.get("fit") in ("1", "true", "on")
     scale = conversion.coerce_scale(fields.get("scale", 100))
+    # 旋转后是否缩到纸张内（False = 撑满 100%，默认）。带 token 时以预览 meta 为准。
+    rotate_shrink = fields.get("rotate_shrink") in ("1", "true", "on")
     pages = conversion.parse_pages(fields.get("pages"))
     copies = conversion.parse_copies(fields.get("copies"))
     # rotate: 仅接受 0/90/180/270，非法值归零
@@ -552,6 +557,10 @@ def submit_print(
                 mr = meta["rotate"]
                 if mr in (0, 90, 180, 270):
                     rotate = mr
+            # 同属几何权威：撑满 / 缩到纸张内决定设备盒是否换向，
+            # 搞错就会「预览横向 100%，出纸却缩成 71% 竖版」。
+            if "rotate_shrink" in meta:
+                rotate_shrink = bool(meta["rotate_shrink"])
             if "pages" in meta:
                 mp = meta.get("pages")
                 pages = (
@@ -597,6 +606,7 @@ def submit_print(
         "fit": fit,
         "scale": scale,
         "rotate": rotate,
+        "rotate_shrink": rotate_shrink,
         "pages": pages,
         "per_page": per_page,
         "status": "pending",
@@ -643,6 +653,7 @@ def submit_preview_job(
         rotate = 0
     duplex = (fields.get("duplex") if fields.get("duplex") in ("long", "short")
               else "off")
+    rotate_shrink = fields.get("rotate_shrink") in ("1", "true", "on")
 
     job_id = (fields.get("job_id") or "").strip()
     # 复用判断与字段更新在同一把锁内完成：_jobs 里是共享 dict 引用，
@@ -653,7 +664,8 @@ def submit_preview_job(
                     and existing.get("name") == name and existing.get("size") == size)
         if reusable:
             existing.update({"paper": paper, "fit": fit, "pages": pages, "copies": copies,
-                             "rotate": rotate, "duplex": duplex})
+                             "rotate": rotate, "duplex": duplex,
+                             "rotate_shrink": rotate_shrink})
             _save(existing)
             job = existing
     if not reusable:
@@ -667,6 +679,7 @@ def submit_preview_job(
             "dpi": RASTER_DPI,
             "fit": fit,
             "rotate": rotate,
+            "rotate_shrink": rotate_shrink,
             "pages": pages,
             "status": "unprinted",
             "message": "待打印",
@@ -719,7 +732,7 @@ def update_preview_record(job_id: str, patch: dict[str, Any]) -> None:
     """
     if not job_id or not patch:
         return
-    allowed = ("paper", "fit", "rotate", "pages", "per_page")
+    allowed = ("paper", "fit", "rotate", "rotate_shrink", "pages", "per_page")
     fields = {key: value for key, value in patch.items() if key in allowed}
     if not fields:
         return

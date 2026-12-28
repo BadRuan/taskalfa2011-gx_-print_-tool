@@ -12,6 +12,7 @@ import shutil
 import socket
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -167,6 +168,30 @@ class RasterHeaderTests(unittest.TestCase):
         struct.pack_into("<I", bad, second + 392, 0)
         path = self._tmp(bytes(bad))
         self.assertEqual(conversion.patch_raster_header(path, True, True), 1)
+
+    def test_patch_handles_mixed_page_sizes(self):
+        """横向页/竖向页混在同一份光栅里（旋转后撑满）也能逐页改到。
+
+        逐页旋转后每页的设备盒可以不同（822×571 与 571×822），页头步进靠的是
+        “每页自己的 bpl×height”——这条用例直接把两个不同尺寸的页拼起来。
+        """
+        def unit(width, height):
+            hdr = bytearray(conversion.CUPS_HDR_LEN)
+            struct.pack_into("<I", hdr, 372, width)
+            struct.pack_into("<I", hdr, 376, height)
+            struct.pack_into("<I", hdr, 392, width)
+            return bytes(hdr) + b"\x00" * (width * height)
+
+        landscape, portrait = unit(60, 40), unit(40, 60)
+        data = b"RAST" + landscape + portrait[0:]   # 后续页不带魔数
+        path = self._tmp(data)
+        self.assertEqual(conversion.patch_raster_header(path, True, False), 2)
+        second = 4 + conversion.CUPS_HDR_LEN + 60 * 40
+        with open(path, "rb") as f:
+            out = f.read()
+        self.assertEqual(struct.unpack("<I", out[4 + 272:4 + 276])[0], 1)
+        self.assertEqual(struct.unpack("<I", out[second + 272:second + 276])[0], 1)
+        self.assertEqual(struct.unpack("<I", out[second + 372:second + 376])[0], 40)
 
 
 class HelperTests(unittest.TestCase):
@@ -674,9 +699,14 @@ class DbSchemaTests(unittest.TestCase):
             self.assertEqual(rows[0]["per_page"], {})
             # 补列后写入带 per_page 的记录不再报 "no column named per_page"
             db.save_job({"id": "legacy-2", "name": "new.pdf", "status": "pending",
-                         "created_ts": 2.0, "per_page": {"1": {"scale": 50}}})
+                         "created_ts": 2.0, "per_page": {"1": {"scale": 50}},
+                         "rotate_shrink": True})
             got = next(r for r in db.load_all_jobs() if r["id"] == "legacy-2")
             self.assertEqual(got["per_page"], {"1": {"scale": 50}})
+            self.assertTrue(got["rotate_shrink"])
+            # 补列前的旧记录 → False（= 撑满，与新默认一致）
+            old = next(r for r in db.load_all_jobs() if r["id"] == "legacy-1")
+            self.assertFalse(old["rotate_shrink"])
         finally:
             db.DB_PATH = orig
 
@@ -947,7 +977,14 @@ class MetaForPageTests(unittest.TestCase):
 
     def test_malformed_per_page_ignored(self):
         eff = preview.meta_for_page(self._meta(per_page="bad"), 1)
-        self.assertEqual(eff, {"rotate": 0, "scale": 100, "fit_to_page": False})
+        self.assertEqual(eff, {"rotate": 0, "scale": 100, "fit_to_page": False,
+                               "rotate_shrink": False})
+
+    def test_rotate_shrink_overrides_per_page(self):
+        """旋转后是否缩到纸张内也是逐页参数（第 2 页缩小以适应，其余撑满）。"""
+        meta = self._meta(per_page={"2": {"rotate": 90, "rotate_shrink": True}})
+        self.assertTrue(preview.meta_for_page(meta, 2)["rotate_shrink"])
+        self.assertFalse(preview.meta_for_page(meta, 1)["rotate_shrink"])
 
 
 class ConcatRastersTests(unittest.TestCase):
@@ -1210,7 +1247,8 @@ def _fake_preview(token: str, count: int = 3, **meta_extra: object) -> str:
             f.write(_png_stub(page))
     meta = {"name": "假预览.pdf", "size": 12, "created": time.time(),
             "paper": "A4", "fit": True, "fit_to_page": True,
-            "rotate": 0, "scale": 100, "pages": None, "per_page": {},
+            "rotate": 0, "scale": 100, "rotate_shrink": False,
+            "pages": None, "per_page": {},
             "count": count, "rev": 1}
     meta.update(meta_extra)
     with open(os.path.join(directory, "meta.json"), "w", encoding="utf-8") as f:
@@ -1313,6 +1351,34 @@ class PreviewSettingsTests(unittest.TestCase):
             info = preview.apply_settings(token, {"rotate": 0, "scale": 100})
         self.assertEqual(gs.calls, [], "设置未变化时不该起 gs")
         self.assertEqual(info["rev"], 2)
+
+    def test_apply_settings_forces_rerender_for_legacy_meta(self):
+        """升级前建的 meta（没有 rotate_shrink 键）必须全量重画并补上该键。
+
+        新代码按缺省 False（撑满）算几何，而旧 PNG 是按「旋转即缩小」渲的。
+        不重画就会出现「屏幕上是 71% 竖版、响应说 100% 横版」，点打印却按横版出纸。
+        """
+        token = "a1b2c3d4e5f60721"
+        directory = _fake_preview(token, count=2)
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            legacy = json.load(f)
+        legacy.pop("rotate_shrink")          # 模拟老 meta
+        legacy["rotate"] = 90
+        with open(os.path.join(directory, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(legacy, f)
+        with _FakeGs() as gs:
+            preview.apply_settings(token, {"rotate": 90})
+        self.assertEqual(_FakeGs.pages_of(gs.calls[0]), (1, 2), "老 meta 要整段重画")
+        with open(os.path.join(directory, "meta.json"), encoding="utf-8") as f:
+            self.assertIn("rotate_shrink", json.load(f), "重画后必须把键补进去")
+
+    def test_apply_settings_ignores_shrink_change_without_rotation(self):
+        """没旋转时切「撑满/缩小」画面完全相同，不该把页白重画一遍。"""
+        token = "a1b2c3d4e5f60722"
+        _fake_preview(token, count=2)
+        with _FakeGs() as gs:
+            preview.apply_settings(token, {"rotate_shrink": True})
+        self.assertEqual(gs.calls, [], "rotate=0 时 rotate_shrink 不影响几何")
 
     def test_apply_settings_renders_missing_image(self):
         """缺图（历史预览/中途失败）必须补画，不能把 404 图当正常返回。"""
@@ -1441,12 +1507,14 @@ class PreviewSettingsRecordTests(unittest.TestCase):
                                "fit": True, "rotate": 0, "pages": None,
                                "per_page": None, "copies": 1, "duplex": "off"}
         jobs.update_preview_record(jid, {"paper": "A3", "rotate": 90,
+                                         "rotate_shrink": True,
                                          "per_page": {"1": {"rotate": 90}},
                                          "status": "done"})
         with jobs._lock:
             job = jobs._jobs[jid]
             self.assertEqual(job["paper"], "A3")
             self.assertEqual(job["rotate"], 90)
+            self.assertTrue(job["rotate_shrink"], "旋转后缩小也必须同步（不然历史里显示的是旧值）")
             self.assertEqual(job["per_page"], {"1": {"rotate": 90}})
             self.assertEqual(job["status"], "unprinted", "状态不可被设置接口改写")
             job["status"] = "done"
@@ -1810,11 +1878,12 @@ class RasterGeometryTests(unittest.TestCase):
 
     def _cmd(self, **opts):
         w, h, ps = conversion.page_transform(
-            opts.get("paper", "A4"), opts.get("rotate", 0), opts.get("scale", 100))
+            opts.get("paper", "A4"), opts.get("rotate", 0), opts.get("scale", 100),
+            bool(opts.get("rotate_shrink")), bool(opts.get("fit")))
         return conversion._raster_cmd("/tmp/x.pdf", "/tmp/x.raster",
                                       opts.get("paper", "A4"),
                                       bool(opts.get("fit")), ps,
-                                      first=1, last=1)
+                                      first=1, last=1, box=(w, h))
 
     @staticmethod
     def _arg(cmd, flag):
@@ -1824,19 +1893,51 @@ class RasterGeometryTests(unittest.TestCase):
                 return item.split("=", 1)[1]
         raise AssertionError("%s 不在命令里：%s" % (flag, " ".join(cmd)))
 
-    def test_rotation_keeps_portrait_box(self):
-        """90/270 不得交换设备盒（旧全局分支把 A4 变成横向，与预览不一致）。"""
+    def test_rotation_fills_landscape_by_default(self):
+        """默认「撑满」：90/270 把设备盒换成横向，内容才是 100%（A4 → 822×571）。"""
         w, h = conversion.page_box("A4")
-        for rot in (90, 270, 180):
+        for rot in (90, 270):
             cmd = self._cmd(rotate=rot)
+            self.assertEqual(self._arg(cmd, "-dDEVICEWIDTHPOINTS"), str(h))
+            self.assertEqual(self._arg(cmd, "-dDEVICEHEIGHTPOINTS"), str(w))
+        # 180° 转了也是竖向，不能换盒
+        cmd = self._cmd(rotate=180)
+        self.assertEqual(self._arg(cmd, "-dDEVICEWIDTHPOINTS"), str(w))
+        self.assertEqual(self._arg(cmd, "-dDEVICEHEIGHTPOINTS"), str(h))
+
+    def test_rotation_shrink_keeps_portrait_box(self):
+        """选「缩小以适应纸张」时设备盒仍是竖版（旧行为）。"""
+        w, h = conversion.page_box("A4")
+        for rot in (90, 270):
+            cmd = self._cmd(rotate=rot, rotate_shrink=True)
             self.assertEqual(self._arg(cmd, "-dDEVICEWIDTHPOINTS"), str(w))
             self.assertEqual(self._arg(cmd, "-dDEVICEHEIGHTPOINTS"), str(h))
 
     def test_rotation_emits_same_transform_as_preview(self):
+        # 撑满：摆到「横向盒中心 + PageOffset 补偿」(423,275.5)，绕可打印区中心
+        # (297.5,421) 旋转；两个中心必须分开，否则内容会偏出纸边。
         _, _, ps = conversion.page_transform("A4", 90, 100)
         self.assertIn(ps, " ".join(self._cmd(rotate=90)))
-        # 预览用的就是同一个 page_transform：报错时两边一起错，不会静默分叉
-        self.assertTrue(ps.startswith("285.5 411 translate"))
+        self.assertTrue(ps.startswith("423 275.5 translate"), ps)
+        self.assertTrue(ps.endswith("-297.5 -421 translate"), ps)
+        # 缩小以适应：盒不换，首 translate 回到 (297.5,401)，仍是同一旋转中心
+        _, _, shrink = conversion.page_transform("A4", 90, 100, rotate_shrink=True)
+        self.assertTrue(shrink.startswith("297.5 401 translate"), shrink)
+        self.assertTrue(shrink.endswith("-297.5 -421 translate"), shrink)
+        # fit（-dPDFFitPage）不下发 PageOffset，就不做补偿
+        _, _, fitted = conversion.page_transform("A4", 90, 100, fit=True)
+        self.assertTrue(fitted.startswith("411 285.5 translate"), fitted)
+
+    def test_fill_mode_keeps_100_percent(self):
+        """撑满模式不得乘 min/max 因子——转了 90° 还是 100%，不然就是 71%。"""
+        _, _, ps = conversion.page_transform("A4", 90, 100)
+        self.assertIn("1 1 scale", ps)
+        factor = 571 / 822
+        _, _, shrink = conversion.page_transform("A4", 90, 100, rotate_shrink=True)
+        self.assertIn("%.6g %.6g scale" % (factor, factor), shrink)
+        # 用户仍可用缩放控件把内容改小（撑满模式下 scale 照旧生效）
+        _, _, half = conversion.page_transform("A4", 90, 50)
+        self.assertIn("0.5 0.5 scale", half)
 
     def test_no_transform_for_default_geometry(self):
         cmd = self._cmd()
@@ -1863,7 +1964,7 @@ class RasterGeometryTests(unittest.TestCase):
         pieces = [b"RAST" + b"a" * 8, b"RAST" + b"b" * 8, b"RAST" + b"c" * 8]
         calls = []
 
-        def fake_render(pdf, page, paper, fit, ps):
+        def fake_render(pdf, page, paper, fit, ps, box=None):
             calls.append(page)
             return pieces[page - 1]
 
@@ -1878,6 +1979,215 @@ class RasterGeometryTests(unittest.TestCase):
         self.assertEqual(calls, [1, 2, 3])
         self.assertEqual(data, pieces[0] + pieces[1][4:] + pieces[2][4:])
         self.assertEqual(data.count(b"RAST"), 1, "只允许首片保留 4 字节魔数")
+
+
+class SheetGeometryTests(unittest.TestCase):
+    """旋转后纸张/可打印区/边距一起换向（预览响应里的三个几何字段）。"""
+
+    def test_follows_rotation(self):
+        self.assertEqual(conversion.sheet_geometry("A4", 0),
+                         ((595, 842), (571, 822), (12, 10)))
+        self.assertEqual(conversion.sheet_geometry("A4", 90),
+                         ((842, 595), (822, 571), (10, 12)))
+        self.assertEqual(conversion.sheet_geometry("A4", 270),
+                         ((842, 595), (822, 571), (10, 12)))
+        # 180° 转了还是竖向，不能换向
+        self.assertEqual(conversion.sheet_geometry("A4", 180),
+                         ((595, 842), (571, 822), (12, 10)))
+
+    def test_shrink_mode_keeps_portrait(self):
+        self.assertEqual(conversion.sheet_geometry("A4", 90, True),
+                         ((595, 842), (571, 822), (12, 10)))
+
+    def test_other_paper_sizes(self):
+        # A3 竖版 842×1191 → 横向 1191×842，可打印区同步换向
+        self.assertEqual(conversion.sheet_geometry("A3", 90)[0], (1191, 842))
+        self.assertEqual(conversion.sheet_geometry("A3", 90)[1],
+                         conversion.page_box("A3")[::-1])
+
+
+class RotateShrinkSettingsTests(unittest.TestCase):
+    """rotate_shrink 是逐页/全局设置：归一与合并两处都不能丢。"""
+
+    def test_normalize_per_page_accepts_flag(self):
+        out = preview.normalize_per_page({"2": {"rotate_shrink": True},
+                                          "3": {"rotate_shrink": False}})
+        self.assertTrue(out["2"]["rotate_shrink"])
+        self.assertFalse(out["3"]["rotate_shrink"])
+
+    def test_merge_settings_writes_flag(self):
+        merged = preview.merge_settings({"paper": "A4", "rotate": 90},
+                                        {"rotate_shrink": True})
+        self.assertTrue(merged["rotate_shrink"])
+        self.assertEqual(merged["rotate"], 90, "其它字段不能被动过")
+        self.assertFalse(preview.merge_settings(merged, {"rotate_shrink": False})
+                         ["rotate_shrink"])
+
+    def test_merge_settings_ignores_absent_flag(self):
+        merged = preview.merge_settings({"paper": "A4"}, {"scale": 80})
+        self.assertNotIn("rotate_shrink", merged)
+
+
+class PreviewPayloadGeometryTests(unittest.TestCase):
+    """响应里的几何随旋转换向——界面文案不能和缩略图各说一套。"""
+
+    def _payload(self, **meta):
+        token = uuid.uuid4().hex[:16]
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        self.addCleanup(shutil.rmtree, pdir, True)
+        base = {"paper": "A4", "count": 1, "rev": 1, "per_page": {}}
+        base.update(meta)
+        return preview.preview_payload(token, base)
+
+    def test_rotated_sheet_reports_landscape_geometry(self):
+        out = self._payload(rotate=90)
+        self.assertEqual(out["content_pt"], [822, 571])
+        self.assertEqual(out["paper_pt"], [842, 595])
+        self.assertEqual(out["margin_pt"], [10, 12])
+        self.assertFalse(out["rotate_shrink"])
+
+    def test_shrink_mode_reports_portrait_geometry(self):
+        out = self._payload(rotate=90, rotate_shrink=True)
+        self.assertEqual(out["content_pt"], [571, 822])
+        self.assertEqual(out["paper_pt"], [595, 842])
+        self.assertTrue(out["rotate_shrink"])
+
+
+class RotateFillGeometryTests(unittest.TestCase):
+    """真 gs：默认「旋转后撑满纸张」必须是 100%（旧行为会把 A4 缩到 71%）。
+
+    做法：拿一张整页涂黑的 A4 转 90°，量栅格里墨色占的像素比例。撑满模式下
+    可打印区被铺满（~100%）；缩小适应模式下内容只有 0.707² ≈ 48%，四周留白。
+    这是「旋转后到底是不是 100%」唯一能脱离肉眼验收的硬断言。
+    """
+
+    def _raster(self, tmp, rotate_shrink):
+        ps = os.path.join(tmp, "full.ps")
+        with open(ps, "w") as f:
+            f.write("%!PS\n<< /PageSize [595 842] >> setpagedevice\n"
+                    "0 setgray 0 0 595 842 rectfill showpage\n")
+        src = os.path.join(tmp, "full.pdf")
+        conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH",
+                         "-sDEVICE=pdfwrite", "-sOutputFile=" + src, ps])
+        raster = os.path.join(tmp, "full-%d.raster" % int(rotate_shrink))
+        conversion.pdf_to_raster(src, raster, {
+            "paper": "A4", "fit": False, "pages": (1, 1),
+            "rotate": 90, "scale": 100, "rotate_shrink": rotate_shrink})
+        return raster
+
+    @staticmethod
+    def _ink(raster):
+        """返回 (宽, 高, 墨色像素占比)。
+
+        注意极性：CUPS_CSPACE_K（`-dcupsColorSpace=3`）下 **255 = 墨、0 = 白**，
+        与直觉相反——实测空白页全 0、满页黑全 255，把判断写反就会把「整页涂黑」
+        测成「整页空」。
+        """
+        with open(raster, "rb") as f:
+            data = f.read()
+        width, height = struct.unpack("<II", data[4 + 372:4 + 380])
+        bpl = struct.unpack("<I", data[4 + 392:4 + 396])[0]
+        body = data[4 + conversion.CUPS_HDR_LEN:]
+        ink = 0
+        for row in range(height):
+            line = body[row * bpl: row * bpl + width]
+            ink += sum(1 for px in line if px > 128)
+        return width, height, ink / float(width * height)
+
+    def test_fill_mode_covers_whole_sheet(self):
+        if not shutil.which("gs"):
+            self.skipTest("gs 不在宿主 PATH（容器里会跑）")
+        with tempfile.TemporaryDirectory() as tmp:
+            width, height, ratio = self._ink(self._raster(tmp, False))
+        self.assertGreater(width, height, "90° 撑满应输出横向画面")
+        self.assertGreater(ratio, 0.99, "撑满模式整页应被内容铺满（实测 %.3f）" % ratio)
+
+    def test_shrink_mode_leaves_margins(self):
+        if not shutil.which("gs"):
+            self.skipTest("gs 不在宿主 PATH（容器里会跑）")
+        with tempfile.TemporaryDirectory() as tmp:
+            width, height, ratio = self._ink(self._raster(tmp, True))
+        self.assertGreater(height, width, "缩小适应应保持竖向画面")
+        self.assertLess(ratio, 0.9, "缩小适应整页应有留白（实测 %.3f）" % ratio)
+
+    def test_content_is_centered_after_rotation(self):
+        """四种旋转都要把内容中心放在纸面中心——锁住「旋转后内容不偏心」。
+
+    只断言「盖满」测不出平移量错：整页涂黑的内容旋转后本来就大于盒子，偏几十 pt
+    照样盖满。这里用「中心一个黑块、四周留白」的页，量黑块中心：
+    90°/270° 必须在横向纸面中心，180° 在竖向纸面中心，且 90° 与 270° 互为镜像。
+    旧公式（旋转中心用 bw/2,bh/2、不补 PageOffset）在这里会分别差 2pt 与 22pt。
+        """
+        if not shutil.which("gs"):
+            self.skipTest("gs 不在宿主 PATH（容器里会跑）")
+        box = {"paper": "A4", "fit": False, "pages": (1, 1), "scale": 100,
+               "rotate_shrink": False}
+        measured = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = os.path.join(tmp, "dot.ps")
+            with open(ps, "w") as f:
+                # A4 中心 (297.5, 421) 画一个 35×34pt 的黑块
+                f.write("%!PS\n0 setgray 280 404 35 34 rectfill\nshowpage\n")
+            src = os.path.join(tmp, "dot.pdf")
+            conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH",
+                             "-sDEVICE=pdfwrite", "-sOutputFile=" + src, ps])
+            for rot in (90, 180, 270):
+                raster = os.path.join(tmp, "dot%d.raster" % rot)
+                conversion.pdf_to_raster(src, raster, dict(box, rotate=rot))
+                measured[rot] = self._ink_center(raster)
+        for rot in (90, 270):
+            width, height, cx, cy = measured[rot]
+            self.assertGreater(width, height, "%d° 撑满应输出横向画面" % rot)
+            self.assertAlmostEqual(cx, width / 2.0, delta=4,
+                                   msg="%d° 横向偏移：内容不在纸面中心" % rot)
+            self.assertAlmostEqual(cy, height / 2.0, delta=4,
+                                   msg="%d° 纵向偏移：内容不在纸面中心" % rot)
+        width, height, cx, cy = measured[180]
+        self.assertGreater(height, width, "180° 不该换向")
+        self.assertAlmostEqual(cx, width / 2.0, delta=4, msg="180° 横向偏移")
+        self.assertAlmostEqual(cy, height / 2.0, delta=4, msg="180° 纵向偏移")
+
+    @staticmethod
+    def _ink_center(raster):
+        """返回 (宽, 高, 墨色包围盒中心 x, 中心 y)，坐标以像素计、原点在左上。"""
+        with open(raster, "rb") as f:
+            data = f.read()
+        width, height = struct.unpack("<II", data[4 + 372:4 + 380])
+        bpl = struct.unpack("<I", data[4 + 392:4 + 396])[0]
+        body = data[4 + conversion.CUPS_HDR_LEN:]
+        xs: list[int] = []
+        ys: list[int] = []
+        for row in range(height):
+            line = body[row * bpl: row * bpl + width]
+            ink = [x for x, px in enumerate(line) if px > 128]
+            if ink:
+                xs.extend((ink[0], ink[-1]))
+                ys.append(row)
+        if not xs:
+            raise AssertionError("标定黑块没有渲染出来")
+        return width, height, (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+
+    def test_preview_png_follows_same_box(self):
+        """预览缩略图必须和出纸同向：撑满模式下 90° 的图是横向的。"""
+        if not shutil.which("gs"):
+            self.skipTest("gs 不在宿主 PATH（容器里会跑）")
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = os.path.join(tmp, "full.ps")
+            with open(ps, "w") as f:
+                f.write("%!PS\n0 setgray 0 0 595 842 rectfill\nshowpage\n")
+            src = os.path.join(tmp, "full.pdf")
+            conversion._run(["gs", "-q", "-dNOPAUSE", "-dBATCH",
+                             "-sDEVICE=pdfwrite", "-sOutputFile=" + src, ps])
+            for shrink, expected in ((False, "landscape"), (True, "portrait")):
+                png = os.path.join(tmp, "p%d.png" % int(shrink))
+                preview.render_preview_page(src, png, 1, "A4", False, 90, 100, shrink)
+                pw, ph = preview._png_size(png)
+                self.assertGreater(pw, 0, "预览图未生成")
+                if expected == "landscape":
+                    self.assertGreater(pw, ph, "90° 撑满的预览图应是横向")
+                else:
+                    self.assertGreater(ph, pw, "90° 缩小适应的预览图应是竖向")
 
 
 class RasterGeometryEquivalenceTests(unittest.TestCase):
@@ -1907,6 +2217,11 @@ class RasterGeometryEquivalenceTests(unittest.TestCase):
                 ({"rotate": 90, "scale": 80}, {"1": {"rotate": 90, "scale": 80}}),
                 ({"rotate": 180}, {"1": {"rotate": 180}}),
                 ({"rotate": 270, "scale": 60}, {"1": {"rotate": 270, "scale": 60}}),
+                # 旋转后缩小以适应纸张（旧行为）也必须两条路径一致
+                ({"rotate": 90, "rotate_shrink": True},
+                 {"1": {"rotate": 90, "rotate_shrink": True}}),
+                ({"rotate": 90, "scale": 80, "rotate_shrink": True},
+                 {"1": {"rotate": 90, "scale": 80, "rotate_shrink": True}}),
             ]
             for global_opts, per_page in cases:
                 a = os.path.join(tmp, "a.raster")
@@ -2109,6 +2424,50 @@ class SendRetrySafetyTests(unittest.TestCase):
         os.write(fd, payload)
         os.close(fd)
         return path
+
+
+class RasterToKpslStreamTests(unittest.TestCase):
+    """raster_to_kpsl 必须是**流式版**：滤镜直接写目标文件，不把整份 KPSL 进内存。
+
+    背景：同一个函数名曾被定义两次（旧的 PIPE 版在后面，把流式版静默覆盖了），
+    于是「峰值内存 = 一页 + 1MB」的承诺实际变成「成品 3 倍」，而原有测试只断言
+    “返回字节数 == 文件大小”，两种实现都能过 → 假通过。这里同时锁两件事：
+    符号只有一份，且滤镜的 stdout 不是 PIPE。
+    """
+
+    def test_single_definition(self):
+        with open(conversion.__file__, encoding="utf-8") as f:
+            source = f.read()
+        self.assertEqual(source.count("\ndef raster_to_kpsl("), 1,
+                         "同名函数被重复定义时后者会静默生效（旧的内存版就是这样回来的）")
+
+    def test_filter_writes_target_file_directly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            filter_path = os.path.join(tmp, "fake_filter")
+            with open(filter_path, "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(filter_path, 0o755)
+            raster = os.path.join(tmp, "page.raster")
+            kpsl = os.path.join(tmp, "job.kpsl")
+            with open(raster, "wb") as f:
+                f.write(b"RAST")
+            seen = {}
+
+            def fake_run(cmd, **kwargs):
+                seen.update(kwargs)
+                out = kwargs["stdout"]        # 流式版把文件对象交给滤镜
+                out.write(b"LSPK" + b"\x00" * 64)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with _patched(conversion, FILTER=filter_path), \
+                 _patched(conversion.subprocess, run=fake_run):
+                size = conversion.raster_to_kpsl(raster, kpsl, {"paper": "A4"}, "jid")
+
+            self.assertIsNot(seen.get("stdout"), subprocess.PIPE,
+                             "stdout 被 PIPE 收走 = 整份 KPSL 进内存（旧实现）")
+            self.assertEqual(size, os.path.getsize(kpsl))
+            with open(kpsl, "rb") as f:
+                self.assertTrue(f.read(4) == b"LSPK")
 
 
 class WorkerSendMessageTests(unittest.TestCase):
@@ -2406,6 +2765,8 @@ class PrintPipelineTests(unittest.TestCase):
         self.assertIsNotNone(job.get("finished_ts"))
         self.assertEqual(seen["budget"], (2, "A4"), "预算闸门要按页数与纸张卡")
         self.assertEqual(seen["opts"]["scale"], 100)
+        self.assertFalse(seen["opts"]["rotate_shrink"],
+                         "默认必须撑满（设备盒换向），不得静默缩成 71%")
         self.assertTrue(seen["sent_exists"], "发送时 KPSL 必须还在盘上")
         self.assertFalse(os.path.exists(os.path.join(self.workdir, "page.raster")))
         self.assertFalse(os.path.exists(os.path.join(self.workdir, "job.kpsl")))
@@ -2805,6 +3166,26 @@ class SubmitScaleTests(unittest.TestCase):
         self.addCleanup(_delete_db_jobs, job["id"])
         self.addCleanup(self._drop, job["id"])
         self.assertEqual(job["scale"], 80)
+
+    def test_meta_rotate_shrink_reaches_job(self):
+        """旋转后是否缩到纸张内也是几何权威，必须随作业落库+透传。"""
+        token = uuid.uuid4().hex[:16]
+        pdir = os.path.join(PREVIEW_DIR, token)
+        os.makedirs(pdir, exist_ok=True)
+        self.addCleanup(shutil.rmtree, pdir, True)
+        with open(os.path.join(pdir, "job.pdf"), "wb") as f:
+            f.write(b"%PDF-1.4\n")
+        with open(os.path.join(pdir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": "s.pdf", "paper": "A4", "rotate": 90,
+                       "rotate_shrink": True}, f)
+        with _patched(conversion, pdf_page_count=lambda _p: 2), \
+             _patched(conversion, check_print_budget=lambda n, paper: None):
+            job = jobs.submit_print({"token": token}, [], "10.0.0.1")
+        self.addCleanup(_delete_db_jobs, job["id"])
+        self.addCleanup(self._drop, job["id"])
+        self.assertTrue(job["rotate_shrink"])
+        stored = next(r for r in db.load_all_jobs() if r["id"] == job["id"])
+        self.assertTrue(stored["rotate_shrink"], "落库必须保真（重启后仍按预览出纸）")
 
     @staticmethod
     def _drop(job_id):

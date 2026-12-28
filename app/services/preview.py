@@ -77,26 +77,37 @@ def ensure_dirs() -> None:
 def meta_for_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
     """取某页 effective 参数（per_page 优先，越界/非法回退全局，不抛错）。
 
-    返回 {'rotate': int, 'scale': number, 'fit_to_page': bool}；
+    返回 {'rotate': int, 'scale': number, 'fit_to_page': bool, 'rotate_shrink': bool}；
     meta['per_page'] 的键为 1-based 页码字符串。与正式渲染共用同一套归一逻辑。
     """
     return conversion.effective_page(meta, page)
 
 
+def _geom_key(eff: dict[str, Any]) -> tuple:
+    """eff 里真正影响画面的部分（判断某一页要不要重画的唯一依据）。
+
+    `rotate_shrink` 只在 90°/270° 改变设备盒；rotate 为 0°/180° 时切「撑满/缩小」
+    画面完全相同。若按整个 eff 字典比较，12 页预览就会被白白重画一遍。
+    """
+    rot = conversion.coerce_rotate(eff.get("rotate"))
+    shrink = bool(eff.get("rotate_shrink")) if rot in (90, 270) else False
+    return (rot, conversion.coerce_scale(eff.get("scale")),
+            bool(eff.get("fit_to_page")), shrink)
+
+
 def _preview_gs_cmd(pdf: str, out_pattern: str, first: int, last: int,
                     paper: str, fit: bool, rotate: int,
-                    scale: int | float) -> list[str]:
+                    scale: int | float, rotate_shrink: bool = False) -> list[str]:
     """组装一段 gs 预览命令：渲染 [first, last] 页到 out_pattern。
 
-    几何遵循预览口径（裁定13）：纸张盒恒定，rotate/scale 走 BeginPage 变换，
-    90/270 按 min/max 缩小居中；与打印链路 per_page 非空时的 _render_page 同源。
-    已知分歧（已于 2026-12-25 修正）：打印链路曾有一条全局 rotate/scale 老分支
-    会交换设备盒且不带 translate，与本变换几何不同；现在打印的两个分支都复用
-    conversion._raster_cmd + page_transform，与这里完全一致。
+    几何完全由 `conversion.page_transform` 决定（与打印链路同一个函数）：
+    默认（`rotate_shrink=False`）转 90°/270° 时设备盒**换向**，内容仍为 100%；
+    `rotate_shrink=True` 时设备盒不变，内容按 min/max 缩小后居中。
+
     out_pattern 含 %d 时 gs 按**输出序**从 1 编号（-dFirstPage=5 时第一张是
     %d=1，实测与逐页渲染字节一致），调用方负责改名。
     """
-    w, h, ps = conversion.page_transform(paper, rotate, scale)
+    w, h, ps = conversion.page_transform(paper, rotate, scale, rotate_shrink, fit)
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pnggray",
            "-r%d" % PREVIEW_DPI,
            "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
@@ -114,9 +125,11 @@ def _preview_gs_cmd(pdf: str, out_pattern: str, first: int, last: int,
 
 
 def render_preview_page(pdf: str, png: str, page: int, paper: str, fit: bool,
-                        rotate: int = 0, scale: int | float = 100) -> None:
+                        rotate: int = 0, scale: int | float = 100,
+                        rotate_shrink: bool = False) -> None:
     """用和正式打印完全相同的几何参数渲染单页 PNG（缩放/旋转/裁边一致）。"""
-    _run_gs(_preview_gs_cmd(pdf, png, page, page, paper, fit, rotate, scale))
+    _run_gs(_preview_gs_cmd(pdf, png, page, page, paper, fit, rotate, scale,
+                            rotate_shrink))
 
 
 def group_runs(meta_data: dict[str, Any], first: int, end: int
@@ -147,6 +160,7 @@ def _render_run(pdf: str, workdir: str, run_start: int, run_end: int,
     并行分段之间不会互相覆盖。
     """
     fit, rotate, scale = eff["fit_to_page"], eff["rotate"], eff["scale"]
+    shrink = bool(eff.get("rotate_shrink"))
     if run_start == run_end:
         # 单页也走「临时名 + os.replace」：gs 中途失败会留下 0 字节/半截 PNG，
         # 而该文件的 isfile 为真、mtime 也已变，apply_settings 的缺图补画逻辑
@@ -155,7 +169,7 @@ def _render_run(pdf: str, workdir: str, run_start: int, run_end: int,
         tmp = os.path.join(workdir, "b%d_1.png" % run_start)
         try:
             _run_gs(_preview_gs_cmd(pdf, tmp, run_start, run_start,
-                                    paper, fit, rotate, scale))
+                                    paper, fit, rotate, scale, shrink))
             if not os.path.isfile(tmp):
                 raise JobError("预览生成失败，请稍后重试")
             os.replace(tmp, target)
@@ -169,7 +183,7 @@ def _render_run(pdf: str, workdir: str, run_start: int, run_end: int,
     pattern = os.path.join(workdir, "b%d_%%d.png" % run_start)
     try:
         _run_gs(_preview_gs_cmd(pdf, pattern, run_start, run_end,
-                                paper, fit, rotate, scale))
+                                paper, fit, rotate, scale, shrink))
         for offset, abs_page in enumerate(range(run_start, run_end + 1), start=1):
             tmp = pattern % offset
             if not os.path.isfile(tmp):
@@ -316,6 +330,7 @@ def build_preview(upload_parts: list[tuple[str, bytes]],
         "name": "、".join(names)[:80], "size": total,
         "created": time.time(), "paper": paper, "fit": fit,
         "fit_to_page": fit, "rotate": rotate, "scale": scale,
+        "rotate_shrink": bool(meta.get("rotate_shrink")),
         "pages": list(rng) if rng else None,
         "per_page": normalize_per_page(per_page or {}),
         "count": count, "rev": 1,
@@ -376,15 +391,18 @@ def preview_payload(token: str, meta_data: dict[str, Any],
                        "url": "/api/preview/%s/p%d.png?v=%d" % (token, page, version)})
     paper = meta_data.get("paper") if meta_data.get("paper") in PAPERS else "A4"
     fit = bool(meta_data.get("fit_to_page", meta_data.get("fit")))
-    pw_pt, ph_pt = PAPERS.get(paper, PAPERS["A4"])
-    cw_pt, ch_pt = conversion.page_box(paper)
+    rotate = conversion.coerce_rotate(meta_data.get("rotate"))
+    # 三个几何字段一起换向（纸张/可打印区/边距）：缩略图在转 90° 后就是横向的，
+    # 界面文案若还写竖版尺寸，用户会看到「图和文字各说一套」。
+    paper_pt, content_pt, margin_pt = conversion.sheet_geometry(
+        paper, rotate, bool(meta_data.get("rotate_shrink")))
     return {"ok": True, "token": token, "pages": count, "rendered": rendered,
             "truncated": rendered < (last - first + 1), "range": [first, last],
-            "paper": paper, "fit": fit, "rotate": conversion.coerce_rotate(
-                meta_data.get("rotate")),
+            "paper": paper, "fit": fit, "rotate": rotate,
+            "rotate_shrink": bool(meta_data.get("rotate_shrink")),
             "per_page": normalize_per_page(meta_data.get("per_page") or {}),
-            "paper_pt": [pw_pt, ph_pt], "content_pt": [cw_pt, ch_pt],
-            "margin_pt": list(PAGE_MARGIN), "images": images, "rev": rev}
+            "paper_pt": list(paper_pt), "content_pt": list(content_pt),
+            "margin_pt": list(margin_pt), "images": images, "rev": rev}
 
 
 def _bounds(meta_data: dict[str, Any], pdf: str | None = None
@@ -420,7 +438,7 @@ def normalize_per_page(raw: object) -> dict[str, dict[str, Any]]:
     """校验并归一逐页设置；非法项整项丢弃，任何输入都不抛错。
 
     只接受对象形式（JSON 字符串也认，兼容表单路径），键为 1-based 页码字符串，
-    值为 {rotate, scale, fit_to_page} 的子集；每个字段单独校验。
+    值为 {rotate, scale, fit_to_page, rotate_shrink} 的子集；每个字段单独校验。
     """
     if isinstance(raw, str):
         try:
@@ -443,6 +461,8 @@ def normalize_per_page(raw: object) -> dict[str, dict[str, Any]]:
             entry["scale"] = conversion.coerce_scale(value["scale"])
         if "fit_to_page" in value:
             entry["fit_to_page"] = bool(value["fit_to_page"])
+        if "rotate_shrink" in value:
+            entry["rotate_shrink"] = bool(value["rotate_shrink"])
         if entry:
             out[str(page)] = entry
     return out
@@ -469,6 +489,8 @@ def merge_settings(meta_data: dict[str, Any], settings: dict[str, Any]) -> dict[
         out["rotate"] = conversion.coerce_rotate(settings["rotate"])
     if "scale" in settings and conversion.valid_scale(settings["scale"]):
         out["scale"] = conversion.coerce_scale(settings["scale"])
+    if "rotate_shrink" in settings:
+        out["rotate_shrink"] = bool(settings["rotate_shrink"])
     if "per_page" in settings:
         out["per_page"] = normalize_per_page(settings["per_page"])
     if "pages" in settings:
@@ -534,11 +556,18 @@ def apply_settings(token: str, settings: dict[str, Any]) -> dict[str, Any]:
         paper_changed = new_meta.get("paper") != meta_data.get("paper")
         range_changed = (first, last) != (old_first, old_last)
         end = min(last, first + PREVIEW_MAX_PAGES - 1)
-        if range_changed or paper_changed:
+        # 老 meta（本次升级前建的）没有 rotate_shrink 键：库里那批 PNG 是按旧的
+        # 「旋转即缩小」渲的，而新代码按缺省 False（撑满）算几何。不强制重画就会出现
+        # 「屏幕上是 71% 竖版、响应说 100% 横版」，点打印却真的按横版出纸。
+        stale_geometry = "rotate_shrink" not in meta_data
+        if stale_geometry:
+            new_meta.setdefault("rotate_shrink", False)
+        if range_changed or paper_changed or stale_geometry:
             pages = list(range(first, end + 1))
         else:
             pages = [page for page in range(first, end + 1)
-                     if meta_for_page(meta_data, page) != meta_for_page(new_meta, page)]
+                     if _geom_key(meta_for_page(meta_data, page))
+                     != _geom_key(meta_for_page(new_meta, page))]
         # 缺图的页无论如何要补画（老预览/中途失败的残留）
         missing = [page for page in range(first, end + 1)
                    if not os.path.isfile(os.path.join(pdir, "p%d.png" % page))]

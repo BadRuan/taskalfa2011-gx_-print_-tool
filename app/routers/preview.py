@@ -61,12 +61,15 @@ async def submit_preview(request: Request) -> dict[str, Any]:
             raise JobError("没有收到文件")
         # fit_to_page 是新字段名，fit 为旧字段名，两者兼容
         fit_on = fields.get("fit_to_page", fields.get("fit")) in ("1", "true", "on")
+        # 旋转后是否缩到纸张内：False（默认）= 转 90°/270° 时软件盒换向、内容仍 100%。
+        rotate_shrink = fields.get("rotate_shrink") in ("1", "true", "on")
         per_page = _parse_per_page(fields.get("per_page"))
         scale = conversion.coerce_scale(fields.get("scale"))
         meta = {
             "paper": fields.get("paper") if fields.get("paper") in PAPERS else "A4",
             "fit": fit_on,
             "scale": scale,
+            "rotate_shrink": rotate_shrink,
             "pages": conversion.parse_pages(fields.get("pages")),
         }
         record_fields = dict(
@@ -184,6 +187,8 @@ def _sync_preview_record(payload: dict[str, Any],
             patch["fit"] = bool(payload["fit"])
         if "rotate" in payload and conversion.valid_rotate(payload["rotate"]):
             patch["rotate"] = conversion.coerce_rotate(payload["rotate"])
+        if "rotate_shrink" in payload:
+            patch["rotate_shrink"] = bool(payload["rotate_shrink"])
         if "pages" in payload:
             # 用渲染时归一/夹取过的范围（如 1-999 → 1-5），而不是用户原始输入；
             # 全量预览（空 pages）与建档路径一致存 None。

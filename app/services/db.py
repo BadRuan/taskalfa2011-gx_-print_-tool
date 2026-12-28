@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     fit         INTEGER DEFAULT 0,
     rotate      INTEGER DEFAULT 0,
     scale       INTEGER DEFAULT 100,
+    rotate_shrink INTEGER DEFAULT 0,
     pages       TEXT,
     status      TEXT    DEFAULT 'pending',
     message     TEXT,
@@ -45,8 +46,9 @@ CREATE TABLE IF NOT EXISTS jobs (
 # job dict ↔ DB row 字段映射（顺序与 _SCHEMA 一致）
 _FIELDS = (
     "id", "name", "size", "copies", "duplex", "paper", "dpi",
-    "fit", "rotate", "scale", "pages", "status", "message", "client_ip",
-    "created_ts", "finished_ts", "kpsl_size", "file", "files", "per_page",
+    "fit", "rotate", "scale", "rotate_shrink", "pages", "status", "message",
+    "client_ip", "created_ts", "finished_ts", "kpsl_size", "file", "files",
+    "per_page",
 )
 
 # 建表/升级后必须具备的列（老库缺少的列由 _ensure_columns 用 ALTER TABLE 补）。
@@ -99,6 +101,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         d["per_page"] = {}
     # fit: 0/1 → bool
     d["fit"] = bool(d.get("fit"))
+    # rotate_shrink: 0/1 → bool（老库补列前的记录为 NULL → False = 撑满，与新默认一致）
+    d["rotate_shrink"] = bool(d.get("rotate_shrink"))
     return d
 
 
@@ -117,6 +121,7 @@ def _dict_to_values(job: dict[str, Any]) -> tuple:
         int(bool(job.get("fit"))),
         job.get("rotate", 0),
         int(job.get("scale") or 100),
+        int(bool(job.get("rotate_shrink"))),
         json.dumps(pages) if pages is not None else None,
         job.get("status", "pending"),
         job.get("message"),
@@ -222,6 +227,8 @@ def update_job(job_id: str, **fields: Any) -> None:
         fields["files"] = json.dumps(f) if f is not None else None
     if "fit" in fields:
         fields["fit"] = int(bool(fields["fit"]))
+    if "rotate_shrink" in fields:
+        fields["rotate_shrink"] = int(bool(fields["rotate_shrink"]))
     if "per_page" in fields:
         p = fields["per_page"]
         fields["per_page"] = json.dumps(p) if p else None
