@@ -726,16 +726,20 @@ class DbSchemaTests(unittest.TestCase):
             finally:
                 conn.close()
             self.assertIn("per_page", added)
+            self.assertIn("sheets", added)
             rows = db.load_all_jobs()
             self.assertEqual([r["id"] for r in rows], ["legacy-1"])
             self.assertEqual(rows[0]["per_page"], {})
-            # 补列后写入带 per_page 的记录不再报 "no column named per_page"
+            # 补列前的旧记录没有实体张数 → None（由 jobs._sheets_of 现场推导，不当 0 累加）
+            self.assertIsNone(rows[0].get("sheets"))
+            # 补列后写入带 per_page/sheets 的记录不再报 "no column named …"
             db.save_job({"id": "legacy-2", "name": "new.pdf", "status": "pending",
                          "created_ts": 2.0, "per_page": {"1": {"scale": 50}},
-                         "rotate_shrink": True})
+                         "rotate_shrink": True, "sheets": 4})
             got = next(r for r in db.load_all_jobs() if r["id"] == "legacy-2")
             self.assertEqual(got["per_page"], {"1": {"scale": 50}})
             self.assertTrue(got["rotate_shrink"])
+            self.assertEqual(got["sheets"], 4)
             # 补列前的旧记录 → False（= 撑满，与新默认一致）
             old = next(r for r in db.load_all_jobs() if r["id"] == "legacy-1")
             self.assertFalse(old["rotate_shrink"])
@@ -2922,6 +2926,148 @@ class ListJobsTests(unittest.TestCase):
 
     def test_zero_limit_returns_empty(self):
         self.assertEqual(jobs.list_jobs(0), [])
+
+
+class StatsTests(unittest.TestCase):
+    """数据总览聚合口径：只算已打印、双面按张、设备按来源 IP 去重。
+
+    统计读的是内存 `_jobs`（最新权威），所以每个用例先把 `_jobs` 换成空库，
+    tearDown 原样还原：用例之间不互相污染，也不影响其它类的基线。
+    """
+
+    def setUp(self):
+        with jobs._lock:
+            self._saved = dict(jobs._jobs)
+            jobs._jobs.clear()
+
+    def tearDown(self):
+        with jobs._lock:
+            jobs._jobs.clear()
+            jobs._jobs.update(self._saved)
+
+    def _add(self, jid: str, **kw) -> dict:
+        """往内存塞一条作业（不落库：总览读内存，老记录也得能凭空推导）。"""
+        job = {"id": jid, "name": "s.pdf", "size": 1, "copies": 1, "duplex": "off",
+               "paper": "A4", "dpi": 600, "fit": False, "rotate": 0, "scale": 100,
+               "pages": None, "per_page": {}, "status": "done", "message": "",
+               "client_ip": "10.0.0.1", "created_ts": time.time()}
+        job.update(kw)
+        with jobs._lock:
+            jobs._jobs[jid] = job
+        return job
+
+    def test_empty_store_is_all_zero(self):
+        self.assertEqual(jobs.stats(),
+                         {"print_count": 0, "sheets": 0, "devices": 0})
+
+    def test_only_done_counts_as_printed(self):
+        for status in ("done", "pending", "printing", "error", "unprinted"):
+            self._add("ss-" + status, status=status, sheets=1, pages=(1, 1))
+        result = jobs.stats()
+        self.assertEqual(result["print_count"], 1,
+                         "只有 done 算「实际打出去一次」")
+        self.assertEqual(result["sheets"], 1,
+                         "排队/处理/失败/未打印的作业不能进用纸量")
+
+    def test_sheets_follow_duplex_and_copies(self):
+        """单面 2 页 3 份 = 6 张；双面 2 页 3 份 = 3 张；双面奇数页向上取整。"""
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq1", pages=(1, 2), copies=3)), 6)
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq2", pages=(1, 2), copies=3, duplex="long")), 3)
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq3", pages=(1, 3), copies=1, duplex="long")), 2)
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq4", pages=(1, 3), copies=2, duplex="short")), 4)
+
+    def test_legacy_records_derive_sheets(self):
+        """升级前的记录没有 sheets 列值，得按 pages/copies/duplex 回推（总览不断崖）。"""
+        self._add("sl1", pages=[1, 4], copies=2)                     # 4 页 × 2 份 = 8
+        self._add("sl2", pages=[1, 4], copies=1, duplex="long")      # 4 页双面 = 2
+        self._add("sl4", pages=[1, 2], copies=1, duplex="short", sheets=None)  # 2 页双面 = 1
+        no_pages = self._add("sl3", copies=1)                        # 无 pages → 按 1 页
+        no_pages.pop("pages")
+        self._add("sl5", pages="bad", copies=1)                      # 脏 pages 兜底 1 页
+        self.assertEqual(jobs.stats()["sheets"], 8 + 2 + 1 + 1 + 1)
+        self.assertEqual(jobs.stats()["print_count"], 5)
+
+    def test_devices_dedupe_by_client_ip(self):
+        self._add("sd1", client_ip="10.0.0.1", status="done")
+        self._add("sd2", client_ip="10.0.0.1", status="pending")
+        self._add("sd3", client_ip="10.0.0.2", status="error")
+        self._add("sd4", client_ip="-")
+        self._add("sd5", client_ip="")
+        self._add("sd6", client_ip="   ")
+        self._add("sd7", client_ip=None)
+        self._add("sd8", client_ip=123)
+        no_ip = self._add("sd9")
+        no_ip.pop("client_ip")
+        self.assertEqual(jobs.stats()["devices"], 2,
+                         "去重、不限状态；`-`/空串/空白/None/非字符串/缺键都不算一台设备")
+
+    def _run_pipeline(self, *, fail_send: bool = False, **job_kw) -> dict:
+        """跑一遍 `_process_job`（转换/渲染/发送全走桩），返回内存里的那条记录。"""
+        tmp = tempfile.mkdtemp(prefix="stats-pipe-")
+        jid = "stp" + uuid.uuid4().hex[:6]
+        workdir = os.path.join(tmp, jid)
+        os.makedirs(workdir)
+        old_dir = jobs.JOBS_DIR
+        jobs.JOBS_DIR = tmp
+
+        def cleanup():
+            jobs.JOBS_DIR = old_dir
+            with jobs._lock:
+                jobs._jobs.pop(jid, None)
+            shutil.rmtree(tmp, ignore_errors=True)
+            _delete_db_jobs(jid)
+
+        self.addCleanup(cleanup)
+        job = {"id": jid, "name": "t.pdf", "size": 10, "copies": 2, "duplex": "long",
+               "paper": "A4", "dpi": 600, "fit": False, "rotate": 0, "scale": 100,
+               "pages": None, "per_page": {}, "status": "pending", "message": "排队中",
+               "client_ip": "10.0.0.1", "created_ts": time.time()}
+        job.update(job_kw)
+        with jobs._lock:
+            jobs._jobs[jid] = job
+
+        def fake_pdf(_job, dirpath):
+            path = os.path.join(dirpath, "job.pdf")
+            with open(path, "wb") as f:
+                f.write(b"%PDF-1.4")
+            return path
+
+        def fake_raster(_pdf, raster, _opts):
+            with open(raster, "wb") as f:
+                f.write(b"RAST" + b"\x00" * 8)
+
+        def fake_kpsl(_raster, kpsl, _opts, _jid):
+            with open(kpsl, "wb") as f:
+                f.write(b"LSPK" + b"\x00" * 8)
+            return os.path.getsize(kpsl)
+
+        def boom(_path):
+            raise RuntimeError("printer down")
+
+        with _patched(conversion, job_pdf=fake_pdf,
+                      resolve_pages=lambda pdf, pages: (1, 3),
+                      check_print_budget=lambda n, paper: None,
+                      pdf_to_raster=fake_raster,
+                      patch_raster_header=lambda *a: 2,
+                      raster_to_kpsl=fake_kpsl), \
+             _patched(sending, send_file=boom if fail_send else (lambda path: 12)):
+            jobs._process_job(jid)
+        return jobs._jobs[jid]
+
+    def test_success_persists_sheets_into_record(self):
+        job = self._run_pipeline(pages=(1, 3), copies=2, duplex="long")
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["sheets"], 4, "3 页双面 = 2 张/份，× 2 份 = 4")
+
+    def test_failure_leaves_sheets_unset(self):
+        job = self._run_pipeline(fail_send=True, pages=(1, 3), copies=2)
+        self.assertEqual(job["status"], "error")
+        self.assertIsNone(job.get("sheets"),
+                          "没打出去的作业不能进用纸量（保持 None，不写 0）")
 
 
 class FilterTests(unittest.TestCase):

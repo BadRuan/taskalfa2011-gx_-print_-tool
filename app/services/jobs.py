@@ -6,6 +6,7 @@
 import heapq
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -153,6 +154,11 @@ def _process_job(job_id: str) -> None:
         # 会把 /data 写到满（光栅 A4 约 32.6 MB/页、A3 约 66 MB/页）。
         count = pages[1] - pages[0] + 1 if pages else 1
         conversion.check_print_budget(count, paper)
+        # 实体张数（**仅用于统计**，不进 opts、不进 wire）：双面时两页共用一张纸，
+        # 所以先按「每张几页」向上取整，再乘份数。copies 本来就由滤镜在设备侧出纸，
+        # 这里只是把「实际用了几张纸」记下来，不要再乘进渲染参数。
+        per_sheet = 2 if job["duplex"] in ("long", "short") else 1
+        sheets = math.ceil(count / per_sheet) * int(job.get("copies") or 1)
 
         opts = {
             "paper": paper,
@@ -218,7 +224,7 @@ def _process_job(job_id: str) -> None:
             raise JobError("发送失败：打印机未响应或未就绪，请检查打印机状态")
 
         _update(job_id, status="done", message="已发送到打印机",
-                finished_ts=time.time())
+                finished_ts=time.time(), sheets=sheets)
         for name in ("page.raster", "job.kpsl", "conv.pdf"):
             p = os.path.join(workdir, name)
             if os.path.exists(p):
@@ -465,6 +471,68 @@ def count_jobs(filters: dict[str, str] | None = None) -> int:
         if not filters:
             return len(_jobs)
         return sum(1 for j in _jobs.values() if match_filters(j, filters))
+
+
+def _sheets_of(job: StoredJob) -> int:
+    """单条作业的实体张数：优先用落库的 ``sheets``，老记录（无该键/None）现算。
+
+    老记录（升级前打印完的，或 `_migrate_json` 从 jobs.json 导入的）没有
+    ``sheets`` 列值，若直接当 0 累加，升级后总览的「用纸」会从零重算——所以
+    按与 `_process_job` 同一口径回推：页数 = pages 区间长度（无 pages 按 1 页），
+    双面向上取整到张，再乘份数。
+    """
+    stored = job.get("sheets")
+    if isinstance(stored, int):
+        return stored
+    pages = job.get("pages")
+    try:
+        count = int(pages[1]) - int(pages[0]) + 1 if pages else 1
+    except (TypeError, ValueError, IndexError):
+        count = 1                    # 脏 pages 不能把整个总览拖下水
+    count = max(1, count)
+    per_sheet = 2 if job.get("duplex") in ("long", "short") else 1
+    try:
+        copies = int(job.get("copies") or 1)
+    except (TypeError, ValueError):
+        copies = 1
+    return math.ceil(count / per_sheet) * max(1, copies)
+
+
+def stats() -> dict[str, int]:
+    """「数据总览」卡的三项累计值（O(n)，n = 内存里的作业条数）。
+
+    口径：
+    - ``print_count``：**已打印**（``status == "done"``）的作业条数。用户看的是
+      「实际打出去几次」，排队中/打印中/失败/未打印都不算。
+    - ``sheets``：done 作业的实体纸张总数。双面（long/short）两页算一张，再乘份数；
+      老记录没有 ``sheets`` 时由 ``_sheets_of`` 按 pages/copies/duplex 现算，
+      升级后总览不断崖。
+    - ``devices``：**全部记录**（不限状态）里出现过的来源 IP 台数，排除空值、
+      ``"-"``（wire 层给缺失 IP 的占位）与非字符串。预览/失败也算「有人用过」。
+
+    **为什么不用 SQL 的 COUNT/SUM 聚合**：内存 ``_jobs`` 才是最新权威。
+    ``_update`` 写库失败只留日志、不回滚内存（见 ``_save``），此时 DB 行会比内存旧，
+    走 SQL 会让「总览」与「打印历史」对不上号。而且这里只是一次线性遍历，几百微秒，
+    记录量到十万量级才值得下沉到 SQL（与 ``list_jobs`` 同一取舍）。
+
+    与 ``list_jobs`` 同一约定：**锁内只拷快照，统计在锁外做**，持锁时间与记录数无关。
+    """
+    with _lock:
+        snapshot = list(_jobs.values())
+    print_count = 0
+    sheets = 0
+    devices: set[str] = set()
+    for job in snapshot:
+        ip = job.get("client_ip")
+        if isinstance(ip, str):
+            ip = ip.strip()
+            if ip and ip != "-":
+                devices.add(ip)
+        if job.get("status") != "done":
+            continue
+        print_count += 1
+        sheets += _sheets_of(job)
+    return {"print_count": print_count, "sheets": sheets, "devices": len(devices)}
 
 
 def distinct_papers() -> list[str]:

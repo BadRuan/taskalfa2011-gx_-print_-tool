@@ -57,6 +57,8 @@ class StoredJob(JobRecord):
     client_ip: NotRequired[str]
     finished_ts: NotRequired[float | None]
     kpsl_size: NotRequired[int]
+    # 实体纸张数（双面已折算、乘过份数）：打印成功时落库，仅用于「数据总览」统计
+    sheets: NotRequired[int]
     files: NotRequired[list[str]]
     file: NotRequired[str]
 

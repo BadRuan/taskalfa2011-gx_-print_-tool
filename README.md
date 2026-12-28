@@ -306,6 +306,7 @@ cd ~/Documents/print_server && podman-compose up -d
 | GET | `/api/preview/<token>/p<N>.png` | 预览图（灰度 PNG，120dpi，页号=文档真实页号；URL 带 `?v=<rev>` 做缓存失效） |
 | POST | `/api/preview/<token>/settings` | JSON：`paper`/`fit_to_page`(或`fit`)/`pages`/`rotate`/`rotate_shrink`/`scale`/`per_page`/`job_id`，就地重渲染（不重传文件），响应与 `POST /api/preview` 同形；token 过期 → 404 `preview_expired` |
 | POST | `/api/print` | multipart：`token`（+ 可选 `job_id` 复用预览记录）或 `file` + `copies`/`duplex`/`paper`/`pages`/`fit` → 400 字段不合法（份数、页码范围、`job_id` 不存在/已打印）；413 超限；503 并发满 |
+| GET | `/api/stats` | 数据总览累计值 `{print_count, sheets, devices}`：`print_count` 只算**已打印**（`status=done`）的作业条数，`sheets` 是这些作业实际用的实体纸张数（双面两页算一张，再乘份数；老记录无该列时按 pages/duplex/copies 现算），`devices` 是**全部记录**里去重的来源 IP 台数（排除 `-`/空）。无查询参数 |
 | POST | `/api/test` | 打印内置测试页 |
 
 错误响应统一为 `{"error": "中文说明", "code": "机器可读码"}`（4xx/5xx 同形）。`code` 用于客户端分支，

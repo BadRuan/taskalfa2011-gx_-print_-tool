@@ -7,6 +7,7 @@
 
 ### Added
 
+- `GET /api/stats`（`app/routers/stats.py` → `jobs.stats()`）：给前端「数据总览」卡的累计值 `{print_count, sheets, devices}`。口径：`print_count` 只算**实际打出去**的作业（`status=done`，排队中/失败/未打印不算）；`sheets` 是这些作业的**实体纸张数**——双面（`long`/`short`）两页算一张、再乘份数；`devices` 是**全部记录**（不限状态）里按来源 IP 去重的台数，排除 `-`/空/非字符串。作业成功时把 `sheets` 随 `done` 一起落库（`jobs.db` 新增 `sheets` 列，老库由 `_ensure_columns` 自动补），老记录无该列值时由 `pages`/`duplex`/`copies` 现场推导，升级后总览不断崖。聚合走内存 `_jobs` 而不是 SQL `SUM`/`COUNT`（内存才是最新权威：`_update` 写库失败时内存仍对，走库会让总览与打印历史对不上），锁内只拷快照、锁外一次 O(n) 遍历。测试：`StatsTests` 7 条（空库/只算 done/双面按张/老记录推导/设备去重/成功写 `sheets`/失败不写）+ HTTP 层 1 条（三键为 int 且 `cache-control: no-store`），后端用例 265 → **273**。
 - `tests/test_runtime.py`：补上此前**完全没有覆盖**的运行时路径（10 条用例）——`db._migrate_json` 的 jobs.json→SQLite 迁移与幂等性、`jobs._worker` / `_cleanup_loop` 在异常后不退出循环、`main.lifespan` 的启动顺序（先初始化存储再起 4 条 daemon 线程）、`preview.purge_previews` 只删过期目录、`printer._fetch_status` 的三条真实分支（端口不通 / 端口通但 SNMP 超时 / 全通）、`jobs.init_storage` 把中断作业归一为 error。每条用例都做过定向变异验证（把被测逻辑改坏后必须转红），不是「断言 True」的空壳。
 - `app/models.py`：`PerPageEntry` / `JobRecord` / `StoredJob`（TypedDict + NotRequired）与 `JobWire` 别名，把作业记录的形状写成类型，而不是散落在函数签名里的裸 `dict`。
 

@@ -77,6 +77,18 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertFalse(state["printer"]["snmp_ok"])
         self.assertEqual(state["jobs"], [])
 
+    def test_stats_reports_counts_and_no_store(self):
+        r = self.client.get("/api/stats")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(set(body), {"print_count", "sheets", "devices"})
+        for key, value in body.items():
+            self.assertIsInstance(value, int, "%s 必须是 int（前端直接当数字用）" % key)
+            self.assertNotIsInstance(value, bool)
+        self.assertEqual(body, {"print_count": 0, "sheets": 0, "devices": 0},
+                         "setUp 已清空内存里的作业，空库三项都必须是 0")
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
+
     def test_unknown_get_404(self):
         r = self.client.get("/api/nope")
         self.assertEqual(r.status_code, 404)
