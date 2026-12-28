@@ -79,7 +79,7 @@ tests/                        # 单元与接口测试（stdlib unittest，零依
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| **Web 服务端口** | **8088/tcp** | 唯一需要对外开放的端口（print-web 容器 `${WEB_PORT:-8088}:80`）。后端 print-backend **不发布宿主端口**，只在 compose 内网供 nginx 反代 `/api/` |
+| **Web 服务端口** | **8088/tcp** | 唯一需要对外开放的端口（print-web 容器 `${WEB_PORT:-8088}:8080`，容器内以非 root 的 nginx 用户监听 8080，绑不了 80）。后端 print-backend **不发布宿主端口**，只在 compose 内网供 nginx 反代 `/api/` |
 | 打印机数据口（出向） | `192.168.0.199:9100/tcp` | 服务主动连打印机发 KPSL 流，**不需要映射、不需要开防火墙** |
 | 打印机 SNMP（出向） | `192.168.0.199:161/udp` | 查在线状态 / 面板文本 / 累计页数 |
 | **目录映射** | `<宿主>…/data` → 容器 **`/data`** | 作业、预览、`jobs.db`（v2.0.2 起从 `jobs.json` 迁移）、测试素材全在这里；**容器删了重建数据也不丢**，镜像里没有任何业务数据 |
@@ -138,9 +138,14 @@ OCI 格式构建会**静默忽略 Dockerfile 的 HEALTHCHECK**（项目自述限
 > podman image inspect localhost/tasklafa-print-backend:latest --format '{{.ID}} {{.Created}}'   # 必须没变
 > podman inspect print-backend --format '{{json .Config.Healthcheck}}'                          # 必须非 null
 > ```
+> ```bash
+> podman build --format docker --http-proxy=false -t tasklafa-print-web:latest print_vue
+> podman inspect print-web --format '{{json .Config.Healthcheck}}'                          # 必须非 null
+> ```
 >
-> （`print-web` 的 Dockerfile 本身没定义 HEALTHCHECK，所以只有后端需要这套核对；
-> 要前端也有探活得先给前端镜像加一条 `HEALTHCHECK`。）
+> 前后端**都已定义 HEALTHCHECK**（前端探容器内 `http://127.0.0.1:8080/`，用镜像自带 busybox
+> `wget -Y off`——带 `-Y off` 是因为宿主 `http_proxy` 会被透传进容器，busybox wget 连 127.0.0.1
+> 也会走代理，导致无端 unhealthy）。
 
 ### ⚠️ compose 的 build.context 为什么用 `${WORKSPACE_DIR}` 而不是 `..`
 
@@ -171,7 +176,7 @@ OSError: Dockerfile not found in .../dev_project/taskalfa-print/Dockerfile
 | 服务 | 镜像 | 端口 | 说明 |
 |---|---|---|---|
 | `print-backend` | `tasklafa-print-backend:latest` | 不发布宿主端口 | 打印管线 API（8080 在 compose 内网）；挂载 `/home/ruanfumin/Documents/Docker/tasklafa_print/data:/data:Z` |
-| `print-web` | `tasklafa-print-web:latest` | `${WEB_PORT:-8088}:80` | nginx 托管前端静态文件 + 反代 `/api/` 到 `print-backend:8080` |
+| `print-web` | `tasklafa-print-web:latest` | `${WEB_PORT:-8088}:8080` | nginx（**非 root**，容器内听 8080，自带 HEALTHCHECK）托管前端静态文件 + 反代 `/api/` 到 `print-backend:8080` |
 
 **打印来源 IP 由服务端自己判定，记录的是**客户端在局域网里的真实地址**：nginx
 （`print_vue/nginx.conf`）用 `proxy_set_header X-Forwarded-For $remote_addr` **覆盖**该头，
@@ -196,7 +201,7 @@ podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据�
 |---|---|---|
 | `PRINTER_IP` | `192.168.0.199` | 打印机 IP（compose 里 print-backend 的 environment） |
 | `PRINTER_PORT` | `9100` | 打印机数据端口 |
-| `WEB_PORT` | `8088` | **宿主**发布端口（print-web 的 `${WEB_PORT:-8088}:80`），起栈时以环境变量传入。与容器内监听端口 `8080` 是两回事，后者固定不改 |
+| `WEB_PORT` | `8088` | **宿主**发布端口（print-web 的 `${WEB_PORT:-8088}:8080`），起栈时以环境变量传入。与容器内监听端口 `8080` 是两回事，后者固定不改 |
 | `TZ` | `Asia/Shanghai` | 时区（任务列表的打印时间按它显示） |
 | `DATA_DIR` | `/data` | 容器内数据目录，必须与挂载点一致，**不要改** |
 | `KEEP_DAYS` | `30` | 原始上传文件保留天数；超期只回收作业目录中的文件，历史记录长期保存在数据库 |
@@ -223,7 +228,7 @@ podman-compose up -d   # 有新镜像会自动重建对应容器；作业数据�
 | 停止并删除容器 | `podman-compose down`（**数据不受影响**） |
 | 看容器状态 | `podman-compose ps` |
 | 健康检查 | `curl http://127.0.0.1:8088/api/health` → `{"ok": true}` |
-| 健康状态 | `podman inspect print-backend --format '{{.State.Health.Status}}'` → `healthy` |
+| 健康状态 | `podman inspect print-backend --format '{{.State.Health.Status}}'` → `healthy`（前端同理：`podman inspect print-web`） |
 | 查 HEALTHCHECK 是否还在 | `podman inspect print-backend --format '{{json .Config.Healthcheck}}'`（`null` = 被 podman-compose 重建丢掉了，见上文重新构建） |
 
 ### 数据备份与迁移
@@ -313,9 +318,21 @@ cd ~/Documents/print_server && podman-compose up -d
 # 宿主（只要 python3；gs / pdfinfo / libreoffice 相关用例自动 skip）
 python3 -m unittest discover
 
-# 容器内（gs/libreoffice 相关用例全部真跑；HTTP 用例需要 httpx，镜像未装则自动 skip）
-podman run --rm --entrypoint bash -v "$PWD/tests:/app/tests:Z" tasklafa-print-backend:latest \
-  -c 'python3 -m unittest discover -s /app/tests -t /app -v'
+# 宿主 .venv：完整本地验证（带 httpx，接口用例也真跑；gs/LO 相关仍 skip）
+DATA_DIR=$(mktemp -d) .venv/bin/python -m unittest discover -s tests -t .
+
+# 容器内：gs / pdfinfo / libreoffice 齐备，含 39 条 HTTP 接口用例在内**全部真跑**
+# （只有读仓库源码树的 FontsConfTests 会 skip：镜像里没有 fonts/ 与 Dockerfile）。
+#
+# httpx 是 TestClient 的测试依赖，**不进运行时镜像**，这里临时装一次；因此容器需要
+# 能访问 pip 源。宿主走代理时才出网的环境下加 --network=host + 代理变量（本项目
+# 部署机就是这种，实测不加会 `No matching distribution found for httpx`）：
+podman run --rm --network=host \
+  -e http_proxy="$http_proxy" -e https_proxy="$https_proxy" \
+  --entrypoint bash -v "$PWD/tests:/app/tests:Z" tasklafa-print-backend:latest \
+  -c 'python3 -m pip install -q -r /app/requirements-dev.txt \
+        -i https://pypi.tuna.tsinghua.edu.cn/simple \
+      && cd /app && DATA_DIR=$(mktemp -d) python3 -m unittest discover -s tests -t .'
 
 # 离线端到端：容器内单测 + xlsx/pptx/pdf 上传打印全链路，
 # 用假打印机收流并与 captures/ 金标准逐字节比对（不打真纸）
