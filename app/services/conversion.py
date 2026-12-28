@@ -492,19 +492,6 @@ def page_transform(paper: str, rotate: int = 0, scale: int | float = 100,
     return w, h, ps
 
 
-def concat_rasters(parts: list[bytes]) -> bytes:
-    """把多份单页 CUPS 栅格拼成一份：仅首片保留 4 字节魔数，其余去魔数追加。
-
-    每片都是完整的一页（魔数 + 页头 + 页体），拼接后总页数等于片数。
-    """
-    if not parts:
-        return b""
-    out = bytearray(parts[0])
-    for part in parts[1:]:
-        out.extend(part[4:])
-    return bytes(out)
-
-
 def raster_page_bytes(paper: str, dpi: int = RASTER_DPI) -> int:
     """一页 CUPS 光栅的大致字节数（8bpc 灰度：bytesPerLine = 像素宽）。"""
     w, h = page_box(paper)
@@ -602,8 +589,8 @@ def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
         paper = opts["paper"]
         first, last = opts.get("pages") or (1, pdf_page_count(pdf))
         # 逐页参数不同 → 只能一页一次 gs。**边渲边写文件**（首片写入魔数，
-        # 后续片去掉 4 字节魔数追加）：旧实现先把所有页收进 parts 列表再
-        # concat_rasters 复制一遍，峰值内存是成品的 2~3 倍（200 页 A4 ≈ 6.5 GB）。
+        # 后续片去掉 4 字节魔数追加）：旧实现先把所有页收进 parts 列表、再整份
+        # 复制一遍拼成成品，峰值内存是成品的 2~3 倍（200 页 A4 ≈ 6.5 GB）。
         with open(raster, "wb") as f:
             for page in range(first, last + 1):
                 eff = effective_page(opts, page)
@@ -702,31 +689,15 @@ def _patch_s_buf(out: bytearray | mmap.mmap, val: int = 0x10000) -> bool:
     return False
 
 
-def patch_duplex(data: bytes, flag: int) -> bytes:
-    """KPSL 的 C 块第 3 字节为单双面标志（bytes 版，供测试与一次性场景）。"""
-    out = bytearray(data)
-    _patch_duplex_buf(out, flag)
-    return bytes(out)
-
-
-def patch_s_field(data: bytes, val: int = 0x10000) -> bytes:
-    """KPSL 的 S 块第 3 个双字必须为 0x10000（Windows 驱动恒定如此）。
-
-    官方滤镜在默认 PPD 下写出 0，改与 Windows 一致后 A/B 对照已无差异。
-    """
-    out = bytearray(data)
-    _patch_s_buf(out, val)
-    return bytes(out)
-
-
 def raster_to_kpsl(
     raster: str, kpsl: str, opts: dict[str, Any], job_id: str
 ) -> int:
     """光栅经 rastertokpsl 滤镜打包成 KPSL 流并做 S/C 块修正，返回字节数。
 
     滤镜直接写到文件，再用 mmap 就地修正两个字段：KPSL 与光栅同量级，
-    旧实现把 stdout 收进 PIPE、再经 ``patch_s_field``/``patch_duplex`` 各复制一份，
-    峰值内存是成品的 3 倍。
+    旧实现把 stdout 收进 PIPE、再对整份 bytes 复制两遍打补丁，峰值内存是成品的 3 倍。
+    S 块第 3 个双字必须写成 0x10000（Windows 驱动恒定如此；官方滤镜在默认 PPD 下
+    写 0，改与 Windows 一致后 A/B 对照已无差异）。
     """
     # 只传 PageSize。传 Resolution= 会让滤镜把 G 块分辨率写成 (1,1)、条带高度
     # 变成 608/640，整页几何随之错位。

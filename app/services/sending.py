@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """打印机 9100 raw 发送（从 app/server.py 平移）。
 
-发送端保持**流式**：KPSL 与光栅同量级（200 页 A4 可到 GB 级），
-调用方应优先用 ``send_file``，只有内存数据才用 ``send_to_printer``。
+发送端保持**流式**：KPSL 与光栅同量级（200 页 A4 可到 GB 级），所以对外只留
+``send_file``——边读边发，峰值内存与文件大小无关。
 """
 import os
 import socket
 import time
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Callable, Iterable, Iterator
 
 from app.config import PRINTER_IP, PRINTER_PORT
 
@@ -43,7 +43,7 @@ def _connection(timeout: float) -> Iterator[socket.socket]:
         sock.close()
 
 
-def _send_chunks(sock: socket.socket, chunks) -> int:  # noqa: ANN001 - 迭代器
+def _send_chunks(sock: socket.socket, chunks: Iterable[bytes]) -> int:
     """依次发完若干内存块（块内再按 64KB 切片写），返回总字节数。
 
     **必须循环到每一片写完**：`socket.send` 允许只写一部分（服务端缓冲满、
@@ -80,7 +80,7 @@ def _send_chunks(sock: socket.socket, chunks) -> int:  # noqa: ANN001 - 迭代�
     return sent
 
 
-def _with_retry(once) -> int:  # noqa: ANN001 - 内部工具，唯一用途就是包一层重试
+def _with_retry(once: Callable[[], int]) -> int:
     """打印机忙时会短暂拒连：按 3 次 / 间隔 5s 重试，仍失败才抛错。
 
     **只重试「一个字节都没发出去」的失败**（连不上、连上即断）。
@@ -108,8 +108,7 @@ def _with_retry(once) -> int:  # noqa: ANN001 - 内部工具，唯一用途就�
 def send_file(path: str, timeout: float = 120) -> int:
     """把 KPSL 文件流式发到 9100，返回发送字节数。
 
-    旧实现是 ``sending.send_to_printer(f.read())``：把整份文件读进内存再发，
-    是打印链路最后一个「整文件驻留」点。这里边读边发，峰值内存与文件大小无关。
+    旧实现把整份文件 ``f.read()`` 进内存再发，是打印链路最后一个「整文件驻留」点。
     """
     # 文件不存在/不可读属本地错误，跟打印机无关：直接抛，不要耗掉 3 次重试的 10 秒
     if not os.path.isfile(path):
@@ -118,14 +117,5 @@ def send_file(path: str, timeout: float = 120) -> int:
     def once() -> int:
         with open(path, "rb") as fp, _connection(timeout) as sock:
             return _send_chunks(sock, iter(lambda: fp.read(READ_CHUNK), b""))
-
-    return _with_retry(once)
-
-
-def send_to_printer(data: bytes, timeout: float = 120) -> int:
-    """发到 9100（已在内存里的数据；测试页、离线端到端脚本用）。"""
-    def once() -> int:
-        with _connection(timeout) as sock:
-            return _send_chunks(sock, [memoryview(data)])
 
     return _with_retry(once)

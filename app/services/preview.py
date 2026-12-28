@@ -7,6 +7,7 @@
     只重渲染 effective 参数真正变化的页（见模块内注释）。
 """
 import json
+import logging
 import math
 import os
 import shutil
@@ -23,6 +24,9 @@ from app.errors import JobError, PreviewExpired
 from app.services import conversion
 
 PREVIEW_DIR = os.path.join(DATA_DIR, "preview")
+
+log = logging.getLogger(__name__)
+
 PREVIEW_MAX_PAGES = 12      # 预览最多渲染多少页
 PREVIEW_DPI = 120
 PREVIEW_KEEP_HOURS = 24
@@ -581,11 +585,18 @@ def apply_settings(token: str, settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def purge_previews() -> None:
-    """删除超过 PREVIEW_KEEP_HOURS 的预览目录（纯文件系统操作）。"""
+    """删除超过 PREVIEW_KEEP_HOURS 的预览目录（纯文件系统操作）。
+
+    单个目录回收失败只记 warning、不中断整体回收：之前是裸 ``except: pass``，
+    磁盘写满/权限错误导致的「预览永远清不掉」在日志里完全看不到。
+    """
     now = time.time()
     try:
         names = os.listdir(PREVIEW_DIR)
-    except Exception:
+    except FileNotFoundError:
+        return                       # 首次启动尚无预览目录，属正常
+    except OSError:
+        log.warning("purge_previews: 无法列出预览目录 %s", PREVIEW_DIR, exc_info=True)
         return
     for name in names:
         fp = os.path.join(PREVIEW_DIR, name)
@@ -599,5 +610,5 @@ def purge_previews() -> None:
                     lock = _LOCKS.get(name)
                     if lock is not None and not lock.locked():
                         _LOCKS.pop(name, None)
-        except Exception:
-            pass
+        except OSError:
+            log.warning("purge_previews: 回收预览 %s 失败", name, exc_info=True)
