@@ -333,13 +333,48 @@ def prewarm_libreoffice() -> None:
 
 
 def page_box(paper: str) -> tuple[int, int]:
-    """返回该纸张的可打印区（pt）。"""
+    """返回该纸张的可打印区（pt），恒为**纵向**（纸张装进纸盒的方向）。"""
     box = IMAGEABLE.get(paper)
     if box:
         return box
     w, h = PAPERS.get(paper, PAPERS["A4"])
     mx, my = PAGE_MARGIN
     return w - 2 * mx, h - 2 * my
+
+
+def sheet_box(paper: str, rotate: int = 0,
+              rotate_shrink: bool = False) -> tuple[int, int]:
+    """返回设备盒（= 出纸画面）尺寸 pt，是光栅/预览的**唯一**画布尺寸。
+
+    `rotate_shrink=False`（默认，即「旋转后撑满纸张」）时，90°/270° 会把
+    可打印区**宽高互换**：内容原地转 90° 后仍是 100%，画面自然变成横向，
+    一张 A4 竖版文档右转 90° 就是 822×571pt 的横向画面——不是把内容缩到
+    71% 塞回竖版纸盒里。
+
+    `rotate_shrink=True` 保留旧行为：画面仍是纵向纸盒，由 `page_transform`
+    把内容按 min/max 缩小（A4 ≈ 0.707）后居中，纸张方向不变。
+
+    180° 两种模式都不换盒（转了 180° 方向还是纵向）。
+    """
+    w, h = page_box(paper)
+    if coerce_rotate(rotate) in (90, 270) and not rotate_shrink:
+        return h, w
+    return w, h
+
+
+def sheet_geometry(paper: str, rotate: int = 0, rotate_shrink: bool = False
+                   ) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
+    """返回 (纸张物理尺寸, 可打印区, 边距) pt —— 预览响应里的三个几何字段。
+
+    三者必须与 `sheet_box` 同步换向，否则界面上的「A4 · 可打印区 201×290mm」
+    会和缩略图（已经是横向）对不上，用户无法判断到底是哪边出了问题。
+    """
+    pw, ph = PAPERS.get(paper, PAPERS["A4"])
+    cw, ch = page_box(paper)
+    mx, my = PAGE_MARGIN
+    if coerce_rotate(rotate) in (90, 270) and not rotate_shrink:
+        return (ph, pw), (ch, cw), (my, mx)
+    return (pw, ph), (cw, ch), (mx, my)
 
 
 def valid_rotate(value: object) -> bool:
@@ -385,7 +420,7 @@ def coerce_scale(value: object, default: int | float = 100) -> int | float:
 
 
 def effective_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
-    """取 1-based 页码的 effective 参数 {rotate, scale, fit_to_page}。
+    """取 1-based 页码的 effective 参数 {rotate, scale, fit_to_page, rotate_shrink}。
 
     meta['per_page'] 以 1-based 页码字符串为键，逐页覆盖全局；页不存在、
     条目非法或单项值非法时该项静默回退全局，任何输入都不抛错。
@@ -394,6 +429,8 @@ def effective_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
         "rotate": coerce_rotate(meta.get("rotate")),
         "scale": coerce_scale(meta.get("scale")),
         "fit_to_page": bool(meta.get("fit_to_page", meta.get("fit", False))),
+        # 缺省 False = 「旋转后撑满纸张」（新默认）；老 meta 没这个键也走新默认
+        "rotate_shrink": bool(meta.get("rotate_shrink", False)),
     }
     per = meta.get("per_page")
     if not isinstance(per, dict):
@@ -407,26 +444,42 @@ def effective_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
         result["scale"] = coerce_scale(entry["scale"], result["scale"])
     if "fit_to_page" in entry:
         result["fit_to_page"] = bool(entry["fit_to_page"])
+    if "rotate_shrink" in entry:
+        result["rotate_shrink"] = bool(entry["rotate_shrink"])
     return result
 
 
-def page_transform(paper: str, rotate: int = 0,
-                   scale: int | float = 100) -> tuple[int, int, str]:
-    """返回 (宽pt, 高pt, BeginPage 变换 PS)，纸张几何恒定（裁定13）。
+def page_transform(paper: str, rotate: int = 0, scale: int | float = 100,
+                   rotate_shrink: bool = False) -> tuple[int, int, str]:
+    """返回 (设备盒宽pt, 设备盒高pt, BeginPage 变换 PS)。
 
-    DEVICEWIDTHPOINTS/DEVICEHEIGHTPOINTS 永远取 page_box(paper)，不随旋转交换；
-    旋转/缩放通过 BeginPage 变换矩阵绕可打印区中心施加。90/270 时内容先按
-    min/max 缩小再居中，保证旋转后的横向内容仍落在固定纸张盒内。
+    纸张盒由 `sheet_box` 决定：默认（`rotate_shrink=False`）90°/270° **交换宽高**
+    ——内容原地转 90° 后仍按 100% 撑满横向画面；`rotate_shrink=True` 时不换盒，
+    改为把内容按 min/max（A4 ≈ 0.707）缩小后居中，即旧行为。
+
+    变换矩阵绕**可打印区的中心**旋转缩放、再摆到**设备盒的中心**：
+
+        设备盒中心 translate → 缩放 → 旋转 → 可打印区中心 translate
+
+    两个中心在「不换盒」时是同一个点（旧公式），换盒后必须分开——否则转 90°
+    的画布会把内容顶到右下角（差 (W-w)/2 个点），真机出纸就偏出纸边。
+    与 PageOffset 无关：偏移量负责「把 PDF 页的可打印区对齐到设备原点」，
+    恒为 PAGE_MARGIN，不随旋转变化。
+
     变换为单位矩阵时返回空 PS 串。
     """
-    w, h = page_box(paper)
+    bw, bh = page_box(paper)
+    w, h = sheet_box(paper, rotate, rotate_shrink)
     rot = coerce_rotate(rotate)
-    factor = min(w, h) / max(w, h) if rot in (90, 270) and w and h else 1.0
+    # 只有「旋转后缩小以适应纸张」才需要 min/max 因子；撑满模式下转 90° 的
+    # 横向画布本来就装得下 100% 的内容，再乘一次就成了 71%。
+    factor = (min(bw, bh) / max(bw, bh)
+              if rot in (90, 270) and rotate_shrink and bw and bh else 1.0)
     total = (coerce_scale(scale) / 100.0) * factor
     if rot == 0 and abs(total - 1.0) < 1e-9:
         return w, h, ""
     ps = ("%.6g %.6g translate %.6g %.6g scale %d rotate %.6g %.6g translate"
-          % (w / 2.0, h / 2.0, total, total, -rot, -w / 2.0, -h / 2.0))
+          % (w / 2.0, h / 2.0, total, total, -rot, -bw / 2.0, -bh / 2.0))
     return w, h, ps
 
 
@@ -481,15 +534,19 @@ def check_print_budget(pages: int, paper: str) -> None:
 
 def _raster_cmd(pdf: str, out: str, paper: str, fit: bool, ps: str,
                 first: int | None = None,
-                last: int | None = None) -> list[str]:
+                last: int | None = None,
+                box: tuple[int, int] | None = None) -> list[str]:
     """组装一条 CUPS 光栅渲染命令（**打印链路唯一的几何口径**）。
 
-    ``ps`` 由调用方用 ``page_transform`` 算好：纸张盒恒定（不因旋转交换宽高），
-    rotate/scale 走 BeginPage 变换绕中心施加——与预览的 ``preview._preview_gs_cmd``
-    同源。旧的全局分支（交换设备盒 + 不带 translate 的裸 ``rotate``）与预览几何
-    不一致，旋转/缩放时会让预览与出纸错位，已改为复用本函数。
+    ``ps`` 与 ``box`` 都由调用方用 ``page_transform`` 算好，两者必须成对传入：
+    ``ps`` 把内容绕可打印区中心旋转/缩放、摆到设备盒中心，``box`` 就是那个
+    设备盒（旋转后撑满模式下会换向，822×571）。只改其中一个，内容就会偏离
+    纸边——这是几何链路上最容易出错的地方。
+
+    不传 ``box`` 时退回纵向可打印区（单页渲染/旧调用方），与预览的
+    ``preview._preview_gs_cmd`` 同源。
     """
-    w, h = page_box(paper)
+    w, h = box or page_box(paper)
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=cups",
            "-r%d" % RASTER_DPI,
            "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
@@ -514,18 +571,22 @@ def _raster_cmd(pdf: str, out: str, paper: str, fit: bool, ps: str,
 
 
 def _render_page(pdf: str, page: int, paper: str, fit: bool,
-                 transform_ps: str) -> bytes:
+                 transform_ps: str, box: tuple[int, int] | None = None) -> bytes:
     """把单页渲染成内存 CUPS 栅格（%-stdout 捕获），返回带魔数的单页片段。"""
     return _run(_raster_cmd(pdf, "%stdout", paper, fit, transform_ps,
-                            first=page, last=page))
+                            first=page, last=page, box=box))
 
 
 def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
     """把 PDF 转成 CUPS 光栅（8bpc 灰度、固定可打印区几何）。
 
-    opts["per_page"] 非空时逐页渲染：每页按 effective_page 取 rotate/scale/fit，
-    经 page_transform 施加变换（纸张几何恒定），最后 concat_rasters 拼成一份。
-    否则走原来的单流路径（opts["rotate"] 全局旋转）。
+    opts["per_page"] 非空时逐页渲染：每页按 effective_page 取
+    rotate/scale/fit/rotate_shrink，经 page_transform 施加变换，最后边渲边写。
+    否则走单流路径（opts 里的全局 rotate/scale/rotate_shrink）。
+
+    逐页画布尺寸可以不同（第 1 页转 90° 撑满 = 横向盒、第 2 页不转 = 纵向盒）：
+    CUPS 栅格的页头逐页携带 cupsWidth/cupsHeight，拼接后仍是一份合法流，
+    rastertokpsl 按每页自己的页头打包。
     """
     per = opts.get("per_page")
     if isinstance(per, dict) and per:
@@ -537,18 +598,21 @@ def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
         with open(raster, "wb") as f:
             for page in range(first, last + 1):
                 eff = effective_page(opts, page)
-                _, _, ps = page_transform(paper, eff["rotate"], eff["scale"])
-                piece = _render_page(pdf, page, paper, eff["fit_to_page"], ps)
+                w, h, ps = page_transform(paper, eff["rotate"], eff["scale"],
+                                          eff["rotate_shrink"])
+                piece = _render_page(pdf, page, paper, eff["fit_to_page"], ps,
+                                     box=(w, h))
                 f.write(piece if page == first else piece[4:])
         return
 
     # 无逐页差异：合并成一次 gs 调用（N 页一批，比逐页起进程快），
-    # 几何与预览、per_page 分支共用 page_transform（全局 rotate/scale 不再换设备盒）。
+    # 几何与预览、per_page 分支共用 page_transform（含旋转后是否撑满）。
     paper = opts["paper"]
-    _, _, ps = page_transform(paper, opts.get("rotate", 0), opts.get("scale", 100))
+    w, h, ps = page_transform(paper, opts.get("rotate", 0), opts.get("scale", 100),
+                              bool(opts.get("rotate_shrink")))
     first, last = (opts.get("pages") or (None, None))
     _run(_raster_cmd(pdf, raster, paper, bool(opts.get("fit")), ps,
-                     first=first, last=last))
+                     first=first, last=last, box=(w, h)))
 
 
 def patch_raster_header(raster: str, duplex: bool, tumble: bool) -> int:

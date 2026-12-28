@@ -47,6 +47,8 @@
 
 ### Changed
 
+- **旋转的默认几何变了（行为变更）**：以前「转 90°」= 纸张方向不变、内容缩到 71%；现在是纸张跟着换向、内容仍 100%。`page_transform` 的首尾两个 `translate` 因此不再重合：首 translate 用**设备盒中心**、尾 translate 用**可打印区中心**（不换盒时两者同一个点，旧公式退化成特例）。预览响应里的 `paper_pt`/`content_pt`/`margin_pt` 一并换向，否则界面文案会和缩略图各说一套。
+
 - 文档：把「`podman-compose up` 会在你没传 `--build` 时也重建镜像」的完整因果写进 README——判断依据是**源码 mtime vs 镜像时间**，而 `git checkout`/合并分支会刷新 mtime；两条重建路径都走 OCI 构建、静默丢失 HEALTHCHECK。补上「每次 checkout/合并后重新 `--format docker` 构建」与「用 `podman image inspect … Created` + `podman inspect … Healthcheck` 双重核对」的可复制命令，以及日常运维表里的 HEALTHCHECK 自检行。
 
 - **打印链路全流式化，内存不再随页数增长**：① `pdf_to_raster` 逐页分支改成边渲边写文件（旧实现先收进 `parts` 列表再 `concat_rasters` 复制一遍，峰值是成品的 2~3 倍）；② `patch_raster_header` 改用 `mmap` 就地改每页 4 个字节（旧实现 `bytearray(f.read())` 整份读入再全量回写）；③ `raster_to_kpsl` 让滤镜直接写目标文件，再用 `mmap` 就地修正 S/C 块（旧实现收 PIPE + 两次整份复制）；④ 新增 `sending.send_file` 按 1 MB 分块发送（旧实现 `f.read()` 再发）。结果：峰值内存从「成品 3 倍」降到「一页 + 1 MB」，200 页作业不再依赖机器内存。

@@ -262,7 +262,7 @@ cd ~/Documents/print_server && podman-compose up -d
 前端沿用的打印交互语义（API 契约不变）：
 
 - 上传：拖拽或点击，多文件会**按顺序合并成一个作业**。
-- 参数：单面 / 双面长边 / 双面短边、份数、纸张（A4/A3/A5/Letter/Legal）、页码范围、是否「适应纸张大小」。
+- 参数：单面 / 双面长边 / 双面短边（**默认双面长边**，办公文档最常见的装订方式）、份数、纸张（A4/A3/A5/Letter/Legal）、页码范围、是否「适应纸张大小」。
   分辨率固定 600dpi（打印机原生），不再暴露 300dpi 选项。
 - **页码范围（所见即所得）**：格式 `1-4`、`3`、`2-`（起始必填，结束可省）。预览只渲染这个范围，
   缩略图页码显示的是**文档真实页号**（如「第 5 页 · 打印范围 4-6 · 共 9 页」），改范围会立刻重渲预览；
@@ -271,6 +271,11 @@ cd ~/Documents/print_server && podman-compose up -d
 - **打印预览**：选完文件（或改纸张/适应纸张/页码范围）自动渲染。预览和正式打印共用同一套几何参数
   （可打印区尺寸 + `-dFIXEDMEDIA` + `-dPDFFitPage` 或 `PageOffset` 裁边），
   所以白边、裁切、缩放与真实出纸一致。缩略图网格切页；每页缩略图上可直接左/右转 90°（点两次即 180°，不再有 0/90/180/270 四档按钮），选中后可在工具栏调整该页缩放/适应纸张。
+- **旋转后是否撑满纸张（`rotate_shrink`，默认「撑满」）**：转 90°/270° 时默认让**纸张跟着换向**
+  （A4 竖版 → 横向画面 822×571pt），内容仍是 100%——旧行为是把内容按 `min/max`（A4 ≈ 0.707）
+  缩小后塞回竖版纸盒，转一下就出纸变成 71%。需要「纸不变、内容缩到纸内」时，在工具栏把
+  「旋转后」切到「缩小以适应」（`rotate_shrink=1`），即旧行为。想更小仍用缩放控件（50–100%）。
+  该参数逐页生效（`per_page` 里同名字段），180° 不换向、两种模式等价。
 - **改设置就地重画**：旋转/缩放/纸张/页码范围改动不再重传文件，而是带着预览 token 调
   `POST /api/preview/<token>/settings`，服务端只重画 effective 参数真正变化的那几页
   （单独转一页约 0.28s）。
@@ -285,9 +290,9 @@ cd ~/Documents/print_server && podman-compose up -d
 | GET | `/api/health` | `{"ok": true}` |
 | GET | `/api/state` | 打印机状态 + 最近作业列表 |
 | GET | `/api/jobs` | 打印记录，按创建时间倒序。查询参数（均可选，多个条件 AND）：`limit`(1–1000)/`offset`（分页）、`status`(unprinted/pending/printing/done/error)、`paper`、`duplex`(off/long/short)、`client_ip`（子串，忽略大小写）、`q`（文件名子串，忽略大小写）、`date_from`/`date_to`（`YYYY-MM-DD`，**本地时区日历日**，含当天）。响应 `{jobs, total, papers, offset, limit?}`——`total` 是**命中筛选**的条数、`papers` 是**全库**纸张（供下拉）。非法枚举/日期 → 400；不传任何参数 → 全量（旧行为） |
-| POST | `/api/preview` | multipart：`files`(可多个) / `paper` / `fit`或`fit_to_page` / `pages`（如 `1-4`）/ `rotate`(0/90/180/270) / `scale`(百分数) / `per_page`(逐页 JSON) / `job_id`(复用预览建档记录) → 预览 token + 每页 PNG 地址；页码范围格式错 → 400（来源 IP 由服务端从 XFF 最后一跳判定，不接受前端上报） |
+| POST | `/api/preview` | multipart：`files`(可多个) / `paper` / `fit`或`fit_to_page` / `pages`（如 `1-4`）/ `rotate`(0/90/180/270) / `rotate_shrink`(1=旋转后缩小以适应纸张，缺省 0=撑满，纸随内容转) / `scale`(百分数) / `per_page`(逐页 JSON) / `job_id`(复用预览建档记录) → 预览 token + 每页 PNG 地址；页码范围格式错 → 400（来源 IP 由服务端从 XFF 最后一跳判定，不接受前端上报） |
 | GET | `/api/preview/<token>/p<N>.png` | 预览图（灰度 PNG，120dpi，页号=文档真实页号；URL 带 `?v=<rev>` 做缓存失效） |
-| POST | `/api/preview/<token>/settings` | JSON：`paper`/`fit_to_page`(或`fit`)/`pages`/`rotate`/`scale`/`per_page`/`job_id`，就地重渲染（不重传文件），响应与 `POST /api/preview` 同形；token 过期 → 404 `preview_expired` |
+| POST | `/api/preview/<token>/settings` | JSON：`paper`/`fit_to_page`(或`fit`)/`pages`/`rotate`/`rotate_shrink`/`scale`/`per_page`/`job_id`，就地重渲染（不重传文件），响应与 `POST /api/preview` 同形；token 过期 → 404 `preview_expired` |
 | POST | `/api/print` | multipart：`token`（+ 可选 `job_id` 复用预览记录）或 `file` + `copies`/`duplex`/`paper`/`pages`/`fit` → 400 字段不合法（份数、页码范围、`job_id` 不存在/已打印）；413 超限；503 并发满 |
 | POST | `/api/test` | 打印内置测试页 |
 
@@ -330,6 +335,10 @@ python3 experiments/offline_e2e.py    # 需要 podman
 - **转换缓存**：`/data/conv-cache/` 按「文件内容哈希 + LibreOffice 版本」缓存 Office 文档转出的 PDF（同一份文件重复预览/打印直接复用），`KEEP_DAYS` 内未命中即回收；想强制重新转换（例如怀疑产物过时）删掉该目录即可——缓存键已包含 LibreOffice 版本，换镜像不会误用旧产物。
 - **docx 页脚文本框预清洗**：转换前会摘掉页眉/页脚里的 Word 私有属性 `mso-fit-shape-to-text`（见 `app/services/ooxml.py`）。该属性会让 LibreOffice 陷入布局死循环（58s 且只导出前 10 页/26 页）；摘掉后页脚按文本框原尺寸渲染，版式不变。正文里的同名属性不碰。
 - 只针对 TASKalfa 2011（驱动包是 TASKalfa 1800/2200 系列的 GDI 滤镜，同源）。
+- **旋转后撑满（横向出纸）只做了离线几何核对，未做真机出纸验证**：设备盒换成横向后，
+  rastertokpsl 按每页自己的页头打包（A4 横版 822×571pt → 600dpi 6850×4758 像素），
+  打印机是否按横向走纸、会不会自行再旋转一次需现场确认。若实机不符（出纸方向不对/内容被裁），
+  把工具栏「旋转后」切到「缩小以适应」（`rotate_shrink=1`）即回到早已用真机验证过的纵向路径。
 - 预览最多渲染 12 页，预览产物保留 24 小时后自动清理；「未打印」草稿的免重传 token 超过 24 小时后失效，此时需重新上传同一文件（文件签名一致仍复用同一条记录）。
 - 打印机忙时会拒绝连接，服务端重试 3 次、间隔 5 秒；仍失败则作业报错。
 - 打印机**无纸/卡纸**时作业会被静默丢弃（页面计数不涨），服务端无法感知，只能看面板。
