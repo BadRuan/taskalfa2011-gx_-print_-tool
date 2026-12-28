@@ -1,0 +1,10 @@
+# 仅测试用依赖（**不装进运行时镜像**）。
+#
+# 为什么单独一个文件：`fastapi.testclient.TestClient` 依赖 httpx，而 httpx 不是
+# 服务运行时要的东西。此前 tests/test_http.py 的 39 条接口用例在容器与 CI 里
+# **全部被 skip**（找不到 httpx），CI 绿得很安心，实际一条接口都没跑过。
+#
+# 用法：
+#   pip install -r requirements.txt -r requirements-dev.txt
+#   DATA_DIR=$(mktemp -d) python -m unittest discover -s tests -t .
+httpx>=0.28.0,<1.0

@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """HTTP 层测试：TestClient 承载 7 端点断言；坏 Content-Length 走真实 uvicorn + raw socket。
 
-宿主 python3 缺 fastapi/starlette/httpx2 → 整类跳过；.venv 提供 web 栈时全跑。
+宿主 python3 缺 fastapi/starlette/httpx → 整类跳过；.venv 或装了 requirements-dev.txt
+的环境提供 web 栈时全跑（httpx 是 TestClient 的测试依赖，不进运行时镜像）。
 """
 import json
 import logging
@@ -36,7 +37,7 @@ def _raise_timeout(*_args, **_kwargs):
     raise RuntimeError("snmp timeout")
 
 
-@unittest.skipUnless(_HAS_WEB, "需要 fastapi/starlette/httpx2（仅 .venv 提供）")
+@unittest.skipUnless(_HAS_WEB, "需要 fastapi/starlette/httpx（pip install -r requirements-dev.txt）")
 class HttpSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -75,6 +76,18 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertFalse(state["printer"]["reachable"])
         self.assertFalse(state["printer"]["snmp_ok"])
         self.assertEqual(state["jobs"], [])
+
+    def test_stats_reports_counts_and_no_store(self):
+        r = self.client.get("/api/stats")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(set(body), {"print_count", "sheets", "devices"})
+        for key, value in body.items():
+            self.assertIsInstance(value, int, "%s 必须是 int（前端直接当数字用）" % key)
+            self.assertNotIsInstance(value, bool)
+        self.assertEqual(body, {"print_count": 0, "sheets": 0, "devices": 0},
+                         "setUp 已清空内存里的作业，空库三项都必须是 0")
+        self.assertEqual(r.headers.get("cache-control"), "no-store")
 
     def test_unknown_get_404(self):
         r = self.client.get("/api/nope")
@@ -578,7 +591,7 @@ class HttpSmokeTests(unittest.TestCase):
         self.assertIn("finished_ts", job_wire(jobs.job_view(done)))  # 完成态保留真实键
 
 
-@unittest.skipUnless(_HAS_WEB, "需要 fastapi/starlette/httpx2（仅 .venv 提供）")
+@unittest.skipUnless(_HAS_WEB, "需要 fastapi/starlette/httpx（pip install -r requirements-dev.txt）")
 class LogMessageTests(unittest.TestCase):
     def test_polling_ok_suppressed(self):
         self.assertTrue(should_suppress("/api/state", 200))

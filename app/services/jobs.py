@@ -6,14 +6,14 @@
 import heapq
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import threading
 import time
-import traceback
 import uuid
-from typing import Any
+from typing import Any, cast
 
 from app.config import DATA_DIR, KEEP_DAYS, PAPERS, RASTER_DPI
 from app.errors import (
@@ -23,6 +23,7 @@ from app.errors import (
     RecordConflict,
     RecordNotFound,
 )
+from app.models import JobWire, StoredJob
 from app.services import conversion, db, sending
 
 log = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ log = logging.getLogger(__name__)
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
 
 _lock = threading.RLock()
-_jobs: dict[str, dict[str, Any]] = {}
+_jobs: dict[str, StoredJob] = {}
 _queue: list[str] = []
 _storage_ready = False
 # 测试页生成串行化（内容固定，生成一次后复用）
@@ -52,6 +53,9 @@ def init_storage() -> None:
     行为不变。
     """
     global _storage_ready
+    # 锁内只改内存、收集待落库记录；SQLite 提交放到锁外——与本模块其它写入
+    # 路径（_update/_push_job）同一约定，不持全局锁做磁盘 I/O。
+    interrupted: list[StoredJob] = []
     with _lock:
         if _storage_ready:
             return
@@ -61,9 +65,11 @@ def init_storage() -> None:
             if job.get("status") in ("pending", "printing"):
                 job["status"] = "error"
                 job["message"] = "服务重启，任务已中断"
-                db.update_job(job["id"], status="error", message=job["message"])
+                interrupted.append(job)
             _jobs[job["id"]] = job
         _storage_ready = True
+    for job in interrupted:
+        db.update_job(job["id"], status="error", message=job["message"])
     log.info("jobs: 从 SQLite 恢复 %d 条作业记录", len(_jobs))
 
 
@@ -78,7 +84,7 @@ def fmt_ts(ts: float | None) -> str:
 
 
 # ---------------------------------------------------------------- jobs
-def _save(job: dict[str, Any]) -> None:
+def _save(job: StoredJob) -> None:
     """写入单条作业到 SQLite（替代原 _persist 全量 JSON dump）。"""
     try:
         db.save_job(job)
@@ -106,7 +112,8 @@ def _cleanup_loop() -> None:
         try:
             _cleanup()
         except Exception:
-            traceback.print_exc()
+            # 后台线程不能因为一次清理失败就退出，但失败必须留痕（原来只打 traceback）
+            log.exception("定期清理过期作业/预览失败")
 
 
 def _update(job_id: str, **kw: Any) -> None:
@@ -121,7 +128,7 @@ def _update(job_id: str, **kw: Any) -> None:
         if not job:
             return
         job.update(kw)
-        snapshot = dict(job)
+        snapshot = cast(StoredJob, dict(job))
     _save(snapshot)
 
 
@@ -138,7 +145,7 @@ def _process_job(job_id: str) -> None:
         except JobError:
             raise                       # 中文说明直接给用户（如格式不支持）
         except Exception:
-            traceback.print_exc()
+            log.exception("文件转换失败 (job=%s)", job_id)
             raise JobError("文件转换失败，请确认文件格式是否受支持")
 
         paper = job["paper"]
@@ -147,6 +154,11 @@ def _process_job(job_id: str) -> None:
         # 会把 /data 写到满（光栅 A4 约 32.6 MB/页、A3 约 66 MB/页）。
         count = pages[1] - pages[0] + 1 if pages else 1
         conversion.check_print_budget(count, paper)
+        # 实体张数（**仅用于统计**，不进 opts、不进 wire）：双面时两页共用一张纸，
+        # 所以先按「每张几页」向上取整，再乘份数。copies 本来就由滤镜在设备侧出纸，
+        # 这里只是把「实际用了几张纸」记下来，不要再乘进渲染参数。
+        per_sheet = 2 if job["duplex"] in ("long", "short") else 1
+        sheets = math.ceil(count / per_sheet) * int(job.get("copies") or 1)
 
         opts = {
             "paper": paper,
@@ -176,7 +188,7 @@ def _process_job(job_id: str) -> None:
         except JobError:
             raise
         except Exception:
-            traceback.print_exc()
+            log.exception("页面渲染失败 (job=%s)", job_id)
             raise JobError("页面渲染失败，请稍后重试")
 
         try:
@@ -188,13 +200,14 @@ def _process_job(job_id: str) -> None:
             if patched == 0:
                 log.warning("patch_raster_header 未定位到任何页头 (job=%s)", job_id)
         except Exception:
-            traceback.print_exc()
+            # 不中断打印，但页头修正失败的后果是单面/错位出纸，必须留痕
+            log.exception("页头修正失败 (job=%s)", job_id)
 
         _update(job_id, message="正在生成打印指令…")
         try:
             size = conversion.raster_to_kpsl(raster, kpsl, opts, job_id)
         except Exception:
-            traceback.print_exc()
+            log.exception("打印指令生成失败 (job=%s)", job_id)
             raise JobError("打印指令生成失败，请稍后重试")
 
         _update(job_id, kpsl_size=size, message="正在发送到打印机…")
@@ -207,24 +220,25 @@ def _process_job(job_id: str) -> None:
                       job_id, exc.sent, exc)
             raise JobError(str(exc))
         except Exception:
-            traceback.print_exc()
+            log.exception("发送失败 (job=%s)", job_id)
             raise JobError("发送失败：打印机未响应或未就绪，请检查打印机状态")
 
         _update(job_id, status="done", message="已发送到打印机",
-                finished_ts=time.time())
+                finished_ts=time.time(), sheets=sheets)
         for name in ("page.raster", "job.kpsl", "conv.pdf"):
             p = os.path.join(workdir, name)
             if os.path.exists(p):
                 try:
                     os.unlink(p)
-                except Exception:
-                    pass
+                except OSError:
+                    # 中间产物删不掉只是磁盘占用，但要能被清理线程/人工看到
+                    log.warning("清理作业中间产物失败: %s", p, exc_info=True)
     except JobError as exc:
         _update(job_id, status="error", message=str(exc),
                 finished_ts=time.time())
         _cleanup_partials(workdir)
     except Exception:
-        traceback.print_exc()
+        log.exception("作业处理异常 (job=%s)", job_id)
         _update(job_id, status="error", message="处理失败，请稍后重试",
                 finished_ts=time.time())
         _cleanup_partials(workdir)
@@ -237,8 +251,9 @@ def _cleanup_partials(workdir: str) -> None:
         if os.path.exists(p):
             try:
                 os.unlink(p)
-            except Exception:
-                pass
+            except OSError:
+                # 失败作业的中间产物要占盘到 KEEP_DAYS，删不掉必须留痕
+                log.warning("清理失败作业的中间产物失败: %s", p, exc_info=True)
     for name in os.listdir(workdir) if os.path.isdir(workdir) else []:
         if name.startswith("src") and os.path.isdir(os.path.join(workdir, name)):
             shutil.rmtree(os.path.join(workdir, name), ignore_errors=True)
@@ -257,10 +272,10 @@ def _worker() -> None:
             _process_job(job_id)
         except Exception:
             # _process_job 自己已兜住所有异常；这里再兜一层只为不让后台线程退出
-            traceback.print_exc()
+            log.exception("worker 兜底：作业处理线程异常 (job=%s)", job_id)
 
 
-def _push_job(job: dict) -> dict:
+def _push_job(job: StoredJob) -> StoredJob:
     """登记作业并排队（**校验 + 置 pending + 入队在同一临界区**）。
 
     旧实现把「status 校验」放在 submit_print 里、把入队放在这里，两者跨锁：
@@ -276,13 +291,13 @@ def _push_job(job: dict) -> dict:
             raise RecordConflict("该任务已提交或已完成，请勿重复打印")
         _jobs[job["id"]] = job
         _queue.append(job["id"])
-        snapshot = dict(job)
+        snapshot = cast(StoredJob, dict(job))
     _save(snapshot)
     return job
 
 
-def enqueue(job: dict,
-            upload_parts: list[tuple[str, bytes]]) -> dict:
+def enqueue(job: StoredJob,
+            upload_parts: list[tuple[str, bytes]]) -> StoredJob:
     """上传分片落盘到作业目录，登记文件名并推入队列。"""
     workdir = os.path.join(JOBS_DIR, job["id"])
     os.makedirs(workdir, exist_ok=True)
@@ -366,7 +381,7 @@ def sanitize_msg(status: str | None, message: str | None) -> str:
     return text.replace("已发送", "已打印")
 
 
-def job_view(job: dict) -> dict:
+def job_view(job: StoredJob) -> JobWire:
     """作业记录 → 线级视图：原键全透传 + 9 个派生键（message/client_ip 覆盖）。"""
     out = dict(job)
     out["status_text"] = STATUS_TEXT.get(job.get("status"), "未知")
@@ -394,7 +409,7 @@ def _local_day(ts: Any) -> str:
         return ""
 
 
-def match_filters(job: dict[str, Any], filters: dict[str, str] | None) -> bool:
+def match_filters(job: StoredJob, filters: dict[str, str] | None) -> bool:
     """作业是否命中筛选条件（服务端筛选的唯一实现，与前端旧逻辑逐项对齐）。
 
     空值/未传一律视为「不限」。字符串模糊匹配统一 `in` + lower（与前端一致），
@@ -428,7 +443,7 @@ def match_filters(job: dict[str, Any], filters: dict[str, str] | None) -> bool:
 
 
 def list_jobs(limit: int | None = None, offset: int = 0,
-              filters: dict[str, str] | None = None) -> list[dict[str, Any]]:
+              filters: dict[str, str] | None = None) -> list[StoredJob]:
     """按创建时间倒序返回作业列表（可筛选/截断/分页）。
 
     三个性能点（历史记录永久保留，_jobs 会随年份线性增长）：
@@ -458,6 +473,68 @@ def count_jobs(filters: dict[str, str] | None = None) -> int:
         return sum(1 for j in _jobs.values() if match_filters(j, filters))
 
 
+def _sheets_of(job: StoredJob) -> int:
+    """单条作业的实体张数：优先用落库的 ``sheets``，老记录（无该键/None）现算。
+
+    老记录（升级前打印完的，或 `_migrate_json` 从 jobs.json 导入的）没有
+    ``sheets`` 列值，若直接当 0 累加，升级后总览的「用纸」会从零重算——所以
+    按与 `_process_job` 同一口径回推：页数 = pages 区间长度（无 pages 按 1 页），
+    双面向上取整到张，再乘份数。
+    """
+    stored = job.get("sheets")
+    if isinstance(stored, int):
+        return stored
+    pages = job.get("pages")
+    try:
+        count = int(pages[1]) - int(pages[0]) + 1 if pages else 1
+    except (TypeError, ValueError, IndexError):
+        count = 1                    # 脏 pages 不能把整个总览拖下水
+    count = max(1, count)
+    per_sheet = 2 if job.get("duplex") in ("long", "short") else 1
+    try:
+        copies = int(job.get("copies") or 1)
+    except (TypeError, ValueError):
+        copies = 1
+    return math.ceil(count / per_sheet) * max(1, copies)
+
+
+def stats() -> dict[str, int]:
+    """「数据总览」卡的三项累计值（O(n)，n = 内存里的作业条数）。
+
+    口径：
+    - ``print_count``：**已打印**（``status == "done"``）的作业条数。用户看的是
+      「实际打出去几次」，排队中/打印中/失败/未打印都不算。
+    - ``sheets``：done 作业的实体纸张总数。双面（long/short）两页算一张，再乘份数；
+      老记录没有 ``sheets`` 时由 ``_sheets_of`` 按 pages/copies/duplex 现算，
+      升级后总览不断崖。
+    - ``devices``：**全部记录**（不限状态）里出现过的来源 IP 台数，排除空值、
+      ``"-"``（wire 层给缺失 IP 的占位）与非字符串。预览/失败也算「有人用过」。
+
+    **为什么不用 SQL 的 COUNT/SUM 聚合**：内存 ``_jobs`` 才是最新权威。
+    ``_update`` 写库失败只留日志、不回滚内存（见 ``_save``），此时 DB 行会比内存旧，
+    走 SQL 会让「总览」与「打印历史」对不上号。而且这里只是一次线性遍历，几百微秒，
+    记录量到十万量级才值得下沉到 SQL（与 ``list_jobs`` 同一取舍）。
+
+    与 ``list_jobs`` 同一约定：**锁内只拷快照，统计在锁外做**，持锁时间与记录数无关。
+    """
+    with _lock:
+        snapshot = list(_jobs.values())
+    print_count = 0
+    sheets = 0
+    devices: set[str] = set()
+    for job in snapshot:
+        ip = job.get("client_ip")
+        if isinstance(ip, str):
+            ip = ip.strip()
+            if ip and ip != "-":
+                devices.add(ip)
+        if job.get("status") != "done":
+            continue
+        print_count += 1
+        sheets += _sheets_of(job)
+    return {"print_count": print_count, "sheets": sheets, "devices": len(devices)}
+
+
 def distinct_papers() -> list[str]:
     """全库去重纸张名（供「打印历史」的纸张筛选下拉）。
 
@@ -469,7 +546,7 @@ def distinct_papers() -> list[str]:
     return sorted(papers)
 
 
-def _drop_superseded_uploads(workdir: str, record: dict[str, Any] | None) -> None:
+def _drop_superseded_uploads(workdir: str, record: StoredJob | None) -> None:
     """Token 打印后的清理：记录只引用 job.pdf，预览阶段落的原始上传已无人引用。
 
     不做这一步的话，每个「预览→打印」的文件都会在作业目录里留下一份原始上传
@@ -496,7 +573,7 @@ def _drop_superseded_uploads(workdir: str, record: dict[str, Any] | None) -> Non
 
 def submit_print(
     fields: dict[str, str], files: list[tuple[str, bytes]], ip: str
-) -> dict[str, Any]:
+) -> StoredJob:
     """把一次打印请求（表单字段 + 上传分片）解析、校验并排入队列，返回作业。
 
     几何参数（paper/fit/pages）在带预览 token 时以预览 meta 为权威：预览渲染成
@@ -508,7 +585,7 @@ def submit_print(
     if not files and not token:
         raise JobError("没有收到文件")
     job_id = (fields.get("job_id") or "").strip()
-    existing: dict[str, Any] | None = None
+    existing: StoredJob | None = None
     if job_id:
         with _lock:
             existing = _jobs.get(job_id)
@@ -593,7 +670,7 @@ def submit_print(
                 count = 0
             if count > 0:
                 conversion.check_print_budget(count, paper)
-    job = {
+    job: StoredJob = {
         "id": job_id or uuid.uuid4().hex[:8],
         "name": name or "未命名文件",
         "size": size,
@@ -612,9 +689,12 @@ def submit_print(
         "status": "pending",
         "message": "排队中",
         "client_ip": ip,
-        "created_ts": existing["created_ts"] if job_id else time.time(),
-        **({"finished_ts": None} if job_id else {}),
+        # 复打已有记录时沿用原创建时间。existing 非空 ⇔ job_id 非空（见上面的
+        # RecordNotFound 守卫），这里用局部变量显式取值，不依赖隐式非空。
+        "created_ts": existing["created_ts"] if existing else time.time(),
     }
+    if job_id:
+        job["finished_ts"] = None
     if token:
         src = os.path.join(PREVIEW_DIR, token, "job.pdf")
         workdir = os.path.join(JOBS_DIR, job["id"])
@@ -631,7 +711,7 @@ def submit_print(
 
 def submit_preview_job(
     fields: dict[str, str], files: list[tuple[str, bytes]], ip: str
-) -> dict[str, Any]:
+) -> JobWire:
     """预览阶段即登记 unprinted 记录，返回记录视图（含 ``job_id``）。
 
     带 ``fields['job_id']`` 且指向仍为 unprinted、文件签名（首文件名 + 总字节）
@@ -656,6 +736,7 @@ def submit_preview_job(
     rotate_shrink = fields.get("rotate_shrink") in ("1", "true", "on")
 
     job_id = (fields.get("job_id") or "").strip()
+    job: StoredJob | None = None
     # 复用判断与字段更新在同一把锁内完成：_jobs 里是共享 dict 引用，
     # 锁外 update 会让并发预览产生半更新（reviewer minor #1）。
     with _lock:
@@ -668,7 +749,7 @@ def submit_preview_job(
                              "rotate_shrink": rotate_shrink})
             _save(existing)
             job = existing
-    if not reusable:
+    if job is None:
         job = {
             "id": uuid.uuid4().hex[:8],
             "name": name or "未命名文件",
@@ -744,7 +825,7 @@ def update_preview_record(job_id: str, patch: dict[str, Any]) -> None:
         _save(job)
 
 
-def submit_test(ip: str) -> dict[str, Any]:
+def submit_test(ip: str) -> StoredJob:
     """生成测试页作业并排入队列，返回作业（旧 ``_handle_test`` 语义平移）。
 
     生成失败（如 ghostscript 缺失）不捕获，交由调用方转 500。
@@ -752,7 +833,7 @@ def submit_test(ip: str) -> dict[str, Any]:
     （并发时一个在重写、另一个正在读）。
     """
     src = make_test_pdf()
-    job = {
+    job: StoredJob = {
         "id": "test-" + uuid.uuid4().hex[:6],
         "name": "测试页.pdf",
         "size": os.path.getsize(src),

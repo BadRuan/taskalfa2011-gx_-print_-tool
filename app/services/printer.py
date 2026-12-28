@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """SNMP 探测服务（从 app/server.py 平移）：BER 编解码、逐 OID 查询、状态缓存。"""
+import logging
 import socket
 import threading
 import time
 from typing import Any
 
 from app.config import PRINTER_IP, PRINTER_PORT, SNMP_COMMUNITY
+
+log = logging.getLogger(__name__)
 
 SNMP_OIDS = {
     "page_count": "1.3.6.1.2.1.43.10.2.1.4.1.1",
@@ -196,7 +199,11 @@ def _fetch_status() -> dict[str, Any]:
             result["reachable"] = True
             result["port_open"] = True
         except Exception:
-            pass
+            # 打印机离线是**常见**情形（关电源/换网线），而状态轮询每 5 秒一轮：
+            # 这里用 debug + traceback，既不静默吞掉异常，又不会把日志刷满；
+            # 真正意外的情况由 _status_loop 的 warning 兑底。
+            log.debug("打印机 TCP 端口探测失败 (%s:%s)", PRINTER_IP, PRINTER_PORT,
+                      exc_info=True)
 
         try:
             vals = snmp_get(list(SNMP_OIDS.values()))
@@ -213,7 +220,9 @@ def _fetch_status() -> dict[str, Any]:
             if model:
                 result["model"] = model
         except Exception:
+            # 同上：SNMP 超时在离线/不支持 SNMP 时属预期，用 debug 保留取证能力
             result["snmp_ok"] = False
+            log.debug("SNMP 探测失败 (%s)", PRINTER_IP, exc_info=True)
 
         _status_cache.update(ts=time.time(), value=result)
         return result
@@ -243,7 +252,8 @@ def _status_loop() -> None:
         try:
             _fetch_status()
         except Exception:
-            pass
+            # 后台线程不退出（否则状态永远卡在旧值），且不能像以前那样静默吃掉
+            log.warning("打印机状态轮询异常，继续下一轮", exc_info=True)
         time.sleep(STATUS_REFRESH)
 
 

@@ -9,9 +9,10 @@ import logging
 import os
 import sqlite3
 import time
-from typing import Any
+from typing import Any, cast
 
 from app.config import DATA_DIR, KEEP_DAYS
+from app.models import StoredJob
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +40,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     kpsl_size   INTEGER,
     file        TEXT,
     files       TEXT,
-    per_page    TEXT
+    per_page    TEXT,
+    sheets      INTEGER
 );
 """
 
@@ -48,7 +50,7 @@ _FIELDS = (
     "id", "name", "size", "copies", "duplex", "paper", "dpi",
     "fit", "rotate", "scale", "rotate_shrink", "pages", "status", "message",
     "client_ip", "created_ts", "finished_ts", "kpsl_size", "file", "files",
-    "per_page",
+    "per_page", "sheets",
 )
 
 # 建表/升级后必须具备的列（老库缺少的列由 _ensure_columns 用 ALTER TABLE 补）。
@@ -68,7 +70,7 @@ def _conn() -> sqlite3.Connection:
     return conn
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _row_to_dict(row: sqlite3.Row) -> StoredJob:
     """DB row → job dict；pages/files 从 JSON 反序列化，fit 转 bool。"""
     d = dict(row)
     # pages: "[start,end]" | null → list | None
@@ -103,10 +105,11 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     d["fit"] = bool(d.get("fit"))
     # rotate_shrink: 0/1 → bool（老库补列前的记录为 NULL → False = 撑满，与新默认一致）
     d["rotate_shrink"] = bool(d.get("rotate_shrink"))
-    return d
+    # 键集合就是 _FIELDS（22 个），与 StoredJob 的必选/可选键一一对应
+    return cast(StoredJob, d)
 
 
-def _dict_to_values(job: dict[str, Any]) -> tuple:
+def _dict_to_values(job: StoredJob) -> tuple[Any, ...]:
     """job dict → INSERT/REPLACE 值元组。"""
     pages = job.get("pages")
     files = job.get("files")
@@ -132,6 +135,9 @@ def _dict_to_values(job: dict[str, Any]) -> tuple:
         job.get("file"),
         json.dumps(files) if files is not None else None,
         json.dumps(job.get("per_page")) if job.get("per_page") else None,
+        # 实体张数：只有作业成功时才有值，失败/未完成一律 NULL（**不要** int() 硬转，
+        # None → 0 会让「没打过」和「打了 0 张」在本口径里混为一谈）
+        job.get("sheets"),
     )
 
 
@@ -200,7 +206,7 @@ def _migrate_json(conn: sqlite3.Connection) -> None:
         log.error("_migrate_json: 导入失败: %s", e, exc_info=True)
 
 
-def save_job(job: dict[str, Any]) -> None:
+def save_job(job: StoredJob) -> None:
     """INSERT OR REPLACE 一条作业记录。"""
     conn = _conn()
     try:
@@ -243,7 +249,7 @@ def update_job(job_id: str, **fields: Any) -> None:
         conn.close()
 
 
-def load_all_jobs(limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+def load_all_jobs(limit: int | None = None, offset: int = 0) -> list[StoredJob]:
     """按创建时间倒序返回作业；可选分页。
 
     历史记录是长期保留的（只回收文件、不删行），所以“全量返回”会随时间
@@ -283,11 +289,6 @@ def expired_job_ids(keep_days: int = KEEP_DAYS) -> list[str]:
         return ids
     finally:
         conn.close()
-
-
-def delete_expired(keep_days: int = KEEP_DAYS) -> list[str]:
-    """兼容别名：只返回过期 id，不再删除记录（历史永久保存）。"""
-    return expired_job_ids(keep_days)
 
 
 def delete_job(job_id: str) -> None:

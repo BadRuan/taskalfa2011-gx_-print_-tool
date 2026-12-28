@@ -17,6 +17,7 @@ from app.routers import jobs as jobs_router
 from app.routers import preview as preview_router
 from app.routers import print as print_router
 from app.routers import state as state_router
+from app.routers import stats as stats_router
 from app.services import jobs as jobs_service
 from app.services import printer as printer_service
 
@@ -98,6 +99,7 @@ def create_app() -> FastAPI:
     app = FastAPI(lifespan=lifespan)
     app.include_router(health_router.router)
     app.include_router(state_router.router)
+    app.include_router(stats_router.router)
     app.include_router(jobs_router.router)
     app.include_router(print_router.router)
     app.include_router(preview_router.router)

@@ -7,6 +7,35 @@
 
 ### Added
 
+- `GET /api/stats`（`app/routers/stats.py` → `jobs.stats()`）：给前端「数据总览」卡的累计值 `{print_count, sheets, devices}`。口径：`print_count` 只算**实际打出去**的作业（`status=done`，排队中/失败/未打印不算）；`sheets` 是这些作业的**实体纸张数**——双面（`long`/`short`）两页算一张、再乘份数；`devices` 是**全部记录**（不限状态）里按来源 IP 去重的台数，排除 `-`/空/非字符串。作业成功时把 `sheets` 随 `done` 一起落库（`jobs.db` 新增 `sheets` 列，老库由 `_ensure_columns` 自动补），老记录无该列值时由 `pages`/`duplex`/`copies` 现场推导，升级后总览不断崖。聚合走内存 `_jobs` 而不是 SQL `SUM`/`COUNT`（内存才是最新权威：`_update` 写库失败时内存仍对，走库会让总览与打印历史对不上），锁内只拷快照、锁外一次 O(n) 遍历。测试：`StatsTests` 7 条（空库/只算 done/双面按张/老记录推导/设备去重/成功写 `sheets`/失败不写）+ HTTP 层 1 条（三键为 int 且 `cache-control: no-store`），后端用例 265 → **273**。
+- `tests/test_runtime.py`：补上此前**完全没有覆盖**的运行时路径（10 条用例）——`db._migrate_json` 的 jobs.json→SQLite 迁移与幂等性、`jobs._worker` / `_cleanup_loop` 在异常后不退出循环、`main.lifespan` 的启动顺序（先初始化存储再起 4 条 daemon 线程）、`preview.purge_previews` 只删过期目录、`printer._fetch_status` 的三条真实分支（端口不通 / 端口通但 SNMP 超时 / 全通）、`jobs.init_storage` 把中断作业归一为 error。每条用例都做过定向变异验证（把被测逻辑改坏后必须转红），不是「断言 True」的空壳。
+- `app/models.py`：`PerPageEntry` / `JobRecord` / `StoredJob`（TypedDict + NotRequired）与 `JobWire` 别名，把作业记录的形状写成类型，而不是散落在函数签名里的裸 `dict`。
+
+### Changed
+
+- **作业记录全链路补类型**：`jobs._jobs`、`_save`、`_push_job`、`enqueue`、`job_view`、`match_filters`、`list_jobs`、`submit_*`、`db.save_job` / `load_all_jobs` / `_row_to_dict` / `_dict_to_values` 一律标注 `StoredJob` / `JobWire`。`submit_print` 里对 `existing` 的空值处理改为显式局部变量，不再依赖「`job_id` 非空 ⇒ `existing` 非空」的隐式推理。
+- **wire 层仍是 `Any`，且写清了原因**：`schemas.JobView` 全部字段保持 `Any` 不是偷懒——pydantic 会按注解 coerce（`True`→`1`、`1`→`1.0`、tuple→list），一旦给 wire 写具体类型，前端收到的字节就不再等于作业记录本身。`app/schemas.py` 与 `app/models.py` 的模块注释里写明了这三条理由。
+- **异常不再被吞**：`jobs.py` 的 8 处 `traceback.print_exc()` 改为 `log.exception(...)`（带 job_id/阶段，走 `app` logger，`podman logs` 可见）；`preview.purge_previews`、`jobs._cleanup_partials`、`_process_job` 清理中间产物的裸 `except: pass` 改为 `except OSError` + warning（带 exc_info）；`printer._status_loop` 的 `except: pass` 改为 warning。
+- `printer._fetch_status` 的逐轮探测失败用 **debug** + traceback 记录，而不是 warning：打印机离线是常态、状态轮询 5 秒一轮，用 warning 会把日志刷满；真正的意外由 `_status_loop` 的 warning 兜底。这是「不静默」与「不刷屏」之间的显式取舍。
+- `jobs.init_storage` 恢复中断作业时不再**持锁写库**：锁内只改内存并收集待更新列表，SQLite 提交移到锁外，与 `_update` / `_push_job` 的既有约定一致。
+
+### Removed
+
+- 死代码（生产链路早已不再调用，只有测试还引用，等于一边无人使用一边要维护）：
+  - `conversion.patch_duplex` / `patch_s_field`（bytes 包装版；生产用的是 `_patch_duplex_buf` / `_patch_s_buf` 的 mmap 就地版本）；
+  - `conversion.concat_rasters`（逐页渲染改成边渲边写文件 + 拼接后就没用了）；
+  - `sending.send_to_printer`（打印链路只走 `send_file` 流式发送）；
+  - `db.delete_expired`（纯别名，历史记录不再按行删除）。
+- 对应测试改为直接打生产路径：KPSL 块修正测 `_patch_*_buf`（含「未命中返回 False」），9100 发送测 `send_file`（临时文件 + `FakeSock`）。
+
+### Fixed
+
+- `tests/test_functions.py` 的「分块发送一字节不差」用例此前载荷是 `b"KPSL" + b"\x01" * …`，可读性差且容易被误读成空串；现改为显式转义并保留 2 MiB+123 字节，确保真的跨过 `READ_CHUNK`（1 MiB）分块边界。同时删掉测试文件里重复的一行 `from app import config`。
+
+### 测试
+
+- 后端用例 257 → **265**（删掉 2 条已无对应实现的 concat 用例、新增 10 条运行时用例）；宿主 `.venv` 下 `Ran 265 tests ... OK (skipped=18)`，容器内（gs/pdfinfo/libreoffice 齐备）全量真跑。
+
 - **旋转后是否撑满纸张**（`rotate_shrink`，逐页参数，缺省 `0` = 撑满）：转 90°/270° 时**设备盒跟着换向**（A4 可打印区 571×822 → 822×571），内容仍按 100% 渲染。旧实现不管旋多少度都把设备盒钉在竖版，靠 `min/max`（A4 ≈ 0.707）把内容缩小后居中，于是「点一下右转，出纸内容缩成 71%」。想要旧行为传 `rotate_shrink=1`（纸不变，内容缩到纸内）；180° 不换向，两种模式等价。
 - 接口：`POST /api/preview`（表单 `1/0`）、`POST /api/preview/<token>/settings`（JSON 布尔）、`POST /api/print`（直传文件路径 + token 路径以预览 `meta.json` 为权威）均接受 `rotate_shrink`；`preview_payload` 回显它。
 - `jobs.db` 新增 `rotate_shrink` 列（`INTEGER DEFAULT 0`，老库由 `_ensure_columns` 自动 `ALTER TABLE` 补；老记录读出来是 `False` = 撑满，与新默认一致）。`update_preview_record` 的白名单同步加上它，否则就地重渲染后历史里那条未打印记录会一直显示旧值。

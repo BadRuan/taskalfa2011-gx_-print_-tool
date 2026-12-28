@@ -63,7 +63,10 @@ RUN sed -i 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https:/
 
 # FastAPI + uvicorn（Fedora 仓库无此包，pip 走清华 TUNA 镜像加速）
 # 依赖清单与版本区间集中到 requirements.txt，避免镜像重建时无约束拉到不兼容新版本。
+# 测试依赖清单只作为**文件**带进镜像（不安装）：容器内跑完整测试时需要
+# `pip install -r /app/requirements-dev.txt` 才能把 HTTP 接口用例真跑起来。
 COPY requirements.txt /tmp/requirements.txt
+COPY requirements-dev.txt /app/requirements-dev.txt
 RUN pip install --no-cache-dir --break-system-packages \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
     --trusted-host pypi.tuna.tsinghua.edu.cn \

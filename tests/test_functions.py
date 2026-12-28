@@ -21,9 +21,8 @@ import unittest
 import uuid
 import zipfile
 
-from app import config
-from app.errors import JobError
 from app import config, logging_setup
+from app.errors import JobError
 from app.services import conversion, db, jobs, ooxml, preview, printer, sending
 from app.services.preview import PREVIEW_DIR, build_preview, group_runs, render_preview_page
 
@@ -68,6 +67,31 @@ def _block(tag, body_dwords):
     return bytes(hdr) + b"\x00" * (body_dwords * 4)
 
 
+def _raster_unit(page: int) -> bytes:
+    """造一个 1 页的 CUPS 光栅片段（魔数 + 头 + 极小页体，页体首字节编码页码）。
+
+    逐页渲染用例用它冒充 gs 的输出：页头合法，拼接逻辑就能按页数推进。
+    """
+    hdr = bytearray(conversion.CUPS_HDR_LEN)
+    struct.pack_into("<I", hdr, 372, 8)   # width
+    struct.pack_into("<I", hdr, 376, 2)   # height
+    struct.pack_into("<I", hdr, 392, 4)   # bpl
+    return b"RAST" + bytes(hdr) + bytes([page]) * (4 * 2)
+
+
+def _raster_pages(data: bytes) -> int:
+    """按页头逐页推进，数出拼接后的光栅里有几页。"""
+    pos, pages = 4, 0
+    while pos + conversion.CUPS_HDR_LEN <= len(data):
+        bpl = struct.unpack("<I", data[pos + 392:pos + 396])[0]
+        height = struct.unpack("<I", data[pos + 376:pos + 380])[0]
+        if bpl <= 0 or height <= 0:
+            break
+        pages += 1
+        pos += conversion.CUPS_HDR_LEN + bpl * height
+    return pages
+
+
 class BerTests(unittest.TestCase):
     def test_ber_len(self):
         self.assertEqual(printer._ber_len(5), b"\x05")
@@ -96,32 +120,40 @@ class BerTests(unittest.TestCase):
 
 
 class KpslPatchTests(unittest.TestCase):
-    def test_patch_s_field_sets_0x10000(self):
-        data = b"LSPK" + _block(b"S", 3) + _block(b"C", 1)
-        out = conversion.patch_s_field(data)
+    """KPSL 块修正：S 块第 3 个双字与 C 块单双面标志。
+
+    直接测生产路径用的 ``_patch_*_buf``（就地改 bytearray/mmap）：以前的 bytes 包装版
+    只有测试在用，测不到 mmap 分支，也给了一条「生产已不用却还得维护」的旁路。
+    """
+
+    def test_patch_s_sets_0x10000(self):
+        data = bytearray(b"LSPK" + _block(b"S", 3) + _block(b"C", 1))
+        self.assertTrue(conversion._patch_s_buf(data), "S 块应被定位到")
         # S 块 body 起点 = 4 + 12 = 16，第 3 个双字 = 24..28
-        self.assertEqual(struct.unpack("<I", out[24:28])[0], 0x10000)
+        self.assertEqual(struct.unpack("<I", data[24:28])[0], 0x10000)
         # 后面的 C 块不能被动到
-        self.assertEqual(out[4 + 12 + 12 + 2], 0)
+        self.assertEqual(data[4 + 12 + 12 + 2], 0)
 
-    def test_patch_s_field_skips_other_blocks(self):
-        data = b"LSPK" + _block(b"C", 1) + _block(b"S", 4)
-        out = conversion.patch_s_field(data, val=0x20000)
+    def test_patch_s_skips_other_blocks(self):
+        data = bytearray(b"LSPK" + _block(b"C", 1) + _block(b"S", 4))
+        self.assertTrue(conversion._patch_s_buf(data, val=0x20000))
         s_body = 4 + 12 + 4 + 12          # C 块 12+4 dword 之后才是 S 块
-        self.assertEqual(struct.unpack("<I", out[s_body + 8:s_body + 12])[0], 0x20000)
+        self.assertEqual(struct.unpack("<I", data[s_body + 8:s_body + 12])[0], 0x20000)
 
-    def test_patch_s_field_no_s_block_unchanged(self):
-        data = b"LSPK" + _block(b"C", 1)
-        self.assertEqual(conversion.patch_s_field(data), data)
+    def test_patch_s_no_s_block_is_a_miss(self):
+        data = bytearray(b"LSPK" + _block(b"C", 1))
+        before = bytes(data)
+        self.assertFalse(conversion._patch_s_buf(data), "没有 S 块时必须报未命中")
+        self.assertEqual(bytes(data), before)
 
     def test_patch_duplex_sets_flag(self):
-        data = b"LSPK" + _block(b"S", 3) + _block(b"C", 1)
-        out = conversion.patch_duplex(data, 1)
+        data = bytearray(b"LSPK" + _block(b"S", 3) + _block(b"C", 1))
+        self.assertTrue(conversion._patch_duplex_buf(data, 1))
         # S 块占 4+12+12=28，C 头 28..40，C body 从 40 起，标志位 = body+2
         c_body = 4 + 12 + 12 + 12
-        self.assertEqual(out[c_body + 2], 1)
-        out = conversion.patch_duplex(data, 0)
-        self.assertEqual(out[c_body + 2], 0)
+        self.assertEqual(data[c_body + 2], 1)
+        self.assertTrue(conversion._patch_duplex_buf(data, 0))
+        self.assertEqual(data[c_body + 2], 0)
 
 
 class RasterHeaderTests(unittest.TestCase):
@@ -694,16 +726,20 @@ class DbSchemaTests(unittest.TestCase):
             finally:
                 conn.close()
             self.assertIn("per_page", added)
+            self.assertIn("sheets", added)
             rows = db.load_all_jobs()
             self.assertEqual([r["id"] for r in rows], ["legacy-1"])
             self.assertEqual(rows[0]["per_page"], {})
-            # 补列后写入带 per_page 的记录不再报 "no column named per_page"
+            # 补列前的旧记录没有实体张数 → None（由 jobs._sheets_of 现场推导，不当 0 累加）
+            self.assertIsNone(rows[0].get("sheets"))
+            # 补列后写入带 per_page/sheets 的记录不再报 "no column named …"
             db.save_job({"id": "legacy-2", "name": "new.pdf", "status": "pending",
                          "created_ts": 2.0, "per_page": {"1": {"scale": 50}},
-                         "rotate_shrink": True})
+                         "rotate_shrink": True, "sheets": 4})
             got = next(r for r in db.load_all_jobs() if r["id"] == "legacy-2")
             self.assertEqual(got["per_page"], {"1": {"scale": 50}})
             self.assertTrue(got["rotate_shrink"])
+            self.assertEqual(got["sheets"], 4)
             # 补列前的旧记录 → False（= 撑满，与新默认一致）
             old = next(r for r in db.load_all_jobs() if r["id"] == "legacy-1")
             self.assertFalse(old["rotate_shrink"])
@@ -987,50 +1023,6 @@ class MetaForPageTests(unittest.TestCase):
         self.assertFalse(preview.meta_for_page(meta, 1)["rotate_shrink"])
 
 
-class ConcatRastersTests(unittest.TestCase):
-    """concat_rasters：仅首片保留 4 字节魔数，其余去魔数追加，页数不变。"""
-
-    @staticmethod
-    def _unit(page: int) -> bytes:
-        """构造一个 1 页 raster 片段（魔数 + 头 + 极小的体，体首字节编码页码）。"""
-        hdr = bytearray(conversion.CUPS_HDR_LEN)
-        struct.pack_into("<I", hdr, 372, 8)   # width
-        struct.pack_into("<I", hdr, 376, 2)   # height
-        struct.pack_into("<I", hdr, 392, 4)   # bpl
-        return b"RAST" + bytes(hdr) + bytes([page]) * (4 * 2)
-
-    @staticmethod
-    def _count_pages(data: bytes) -> int:
-        pos, pages = 4, 0
-        while pos + conversion.CUPS_HDR_LEN <= len(data):
-            bpl = struct.unpack("<I", data[pos + 392:pos + 396])[0]
-            height = struct.unpack("<I", data[pos + 376:pos + 380])[0]
-            if bpl <= 0 or height <= 0:
-                break
-            pages += 1
-            pos += conversion.CUPS_HDR_LEN + bpl * height
-        return pages
-
-    def test_strips_magic_from_all_but_first(self):
-        parts = [self._unit(1), self._unit(2), self._unit(3)]
-        out = conversion.concat_rasters(parts)
-        self.assertEqual(out.count(b"RAST"), 1)
-        self.assertEqual(self._count_pages(out), 3)
-        # 体里的页码顺序必须与输入一致
-        bodies = []
-        pos = 4
-        while pos + conversion.CUPS_HDR_LEN <= len(out):
-            body = pos + conversion.CUPS_HDR_LEN
-            bodies.append(out[body])
-            pos = body + 4 * 2
-        self.assertEqual(bodies, [1, 2, 3])
-
-    def test_empty_and_single(self):
-        self.assertEqual(conversion.concat_rasters([]), b"")
-        one = self._unit(1)
-        self.assertEqual(conversion.concat_rasters([one]), one)
-
-
 class PerPageRasterTests(unittest.TestCase):
     """per_page 非空时 pdf_to_raster 逐页渲染并按页参数施加变换，再拼成一份栅格。"""
 
@@ -1041,7 +1033,7 @@ class PerPageRasterTests(unittest.TestCase):
             calls.append(list(cmd))
             fp = next(a for a in cmd if a.startswith("-dFirstPage="))
             page = int(fp.split("=", 1)[1])
-            unit = ConcatRastersTests._unit(page)
+            unit = _raster_unit(page)
             return unit
 
         original = conversion._run
@@ -1081,7 +1073,7 @@ class PerPageRasterTests(unittest.TestCase):
             with open(raster, "rb") as f:
                 out = f.read()
             self.assertEqual(out.count(b"RAST"), 1)
-            self.assertEqual(ConcatRastersTests._count_pages(out), 2)
+            self.assertEqual(_raster_pages(out), 2)
         finally:
             conversion._run = original
 
@@ -1556,6 +1548,16 @@ class FontsConfTests(unittest.TestCase):
 
     FONTS_DIR = os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "fonts")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # 这三条断言看的是**仓库源码树**（fonts/ 与 Dockerfile）。后端镜像只 COPY
+        # app/ + 滤镜，字体装到 /usr/share/fonts/ziti 而不留 fonts/，所以容器内跑
+        # 测试时这些文件本来就不在——以前是 FileNotFoundError（红），现在按依赖
+        # 缺失跳过（与 gs/pdfinfo 缺失同样的处理），不制造假失败。
+        if not (os.path.isdir(cls.FONTS_DIR)
+                and os.path.isfile(os.path.join(os.path.dirname(cls.FONTS_DIR), "Dockerfile"))):
+            raise unittest.SkipTest("源码树不在当前环境（镜像只含 app/，不含 fonts/ 与 Dockerfile）")
 
     def test_conf_is_wellformed_and_has_key_aliases(self):
         import xml.etree.ElementTree as ET
@@ -2259,13 +2261,24 @@ class FakeSock:
         self.closed = True
 
 
-class SendToPrinterTests(unittest.TestCase):
+class _KpslFileMixin:
+    """发送路径只接受文件（流式）：把内存载荷写成临时 KPSL，用例结束自动删。"""
+
+    def _tmpfile(self, payload: bytes) -> str:
+        fd, path = tempfile.mkstemp(suffix=".kpsl")
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        return path
+
+
+class SendFileTests(_KpslFileMixin, unittest.TestCase):
     """9100 发送：分块、重试、失败语义（打印主链路此前零覆盖）。"""
 
-    def test_send_to_printer_sends_all_bytes(self):
+    def test_send_file_sends_all_bytes(self):
         sock = FakeSock()
         with _patched(sending.socket, create_connection=lambda *a, **k: sock):
-            sent = sending.send_to_printer(b"x" * 200000)
+            sent = sending.send_file(self._tmpfile(b"x" * 200000))
         self.assertEqual(sent, 200000)
         self.assertEqual(len(sock.data), 200000)
         self.assertTrue(sock.shutdown_called)
@@ -2275,7 +2288,7 @@ class SendToPrinterTests(unittest.TestCase):
         sock = FakeSock()
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "job.kpsl")
-            payload = b"KPSL" + b"" * ((2 * 1024 * 1024) + 123)
+            payload = b"KPSL" + b"\x01" * ((2 * 1024 * 1024) + 123)
             with open(path, "wb") as f:
                 f.write(payload)
             with _patched(sending.socket, create_connection=lambda *a, **k: sock):
@@ -2295,7 +2308,7 @@ class SendToPrinterTests(unittest.TestCase):
 
         with _patched(sending.socket, create_connection=flaky), \
              _patched(sending.time, sleep=lambda *_: None):
-            sent = sending.send_to_printer(b"abc")
+            sent = sending.send_file(self._tmpfile(b"abc"))
         self.assertEqual(sent, 3)
         self.assertEqual(len(attempts), 3, "打印机忙时应重试 3 次")
 
@@ -2306,7 +2319,7 @@ class SendToPrinterTests(unittest.TestCase):
         with _patched(sending.socket, create_connection=always), \
              _patched(sending.time, sleep=lambda *_: None):
             with self.assertRaises(RuntimeError) as ctx:
-                sending.send_to_printer(b"abc")
+                sending.send_file(self._tmpfile(b"abc"))
         self.assertIn("打印机未响应", str(ctx.exception))
 
     def test_empty_payload_is_an_error(self):
@@ -2314,10 +2327,10 @@ class SendToPrinterTests(unittest.TestCase):
         with _patched(sending.socket, create_connection=lambda *a, **k: sock), \
              _patched(sending.time, sleep=lambda *_: None):
             with self.assertRaises(RuntimeError):
-                sending.send_to_printer(b"")
+                sending.send_file(self._tmpfile(b""))
 
 
-class SendRetrySafetyTests(unittest.TestCase):
+class SendRetrySafetyTests(_KpslFileMixin, unittest.TestCase):
     """已发出数据的连接**不得**重试（否则打印机收到「残稿 + 完整稿」）。
 
     KPSL 是无事务的裸字节流：重连后从头再发一遍，可能重复出纸或错页。
@@ -2347,7 +2360,7 @@ class SendRetrySafetyTests(unittest.TestCase):
         with _patched(sending.socket, create_connection=lambda *a, **k: connects.append(1) or sock), \
              _patched(sending.time, sleep=lambda *_: None):
             with self.assertRaises(sending.SendError) as ctx:
-                sending.send_to_printer(b"x" * 200000)
+                sending.send_file(self._tmpfile(b"x" * 200000))
         self.assertEqual(len(connects), 1, "已发出数据后不能再连一次重发整份流")
         self.assertEqual(ctx.exception.sent, 100000)
         self.assertIn("未自动重试", str(ctx.exception))
@@ -2375,7 +2388,7 @@ class SendRetrySafetyTests(unittest.TestCase):
         with _patched(sending.socket, create_connection=flaky), \
              _patched(sending.time, sleep=lambda *_: None):
             with self.assertRaises(RuntimeError):
-                sending.send_to_printer(b"abc")
+                sending.send_file(self._tmpfile(b"abc"))
         self.assertEqual(len(connects), sending.SEND_RETRIES,
                          "零字节失败应按次数重试")
 
@@ -2390,7 +2403,7 @@ class SendRetrySafetyTests(unittest.TestCase):
         sock = DribbleSock()
         payload = b"Z" * 1000
         with _patched(sending.socket, create_connection=lambda *a, **k: sock):
-            sent = sending.send_to_printer(payload)
+            sent = sending.send_file(self._tmpfile(payload))
         self.assertEqual(sent, len(payload))
         self.assertEqual(sock.data, payload, "部分写入必须续写，否则 KPSL 会缺字节")
 
@@ -2405,7 +2418,7 @@ class SendRetrySafetyTests(unittest.TestCase):
         with _patched(sending.socket, create_connection=conn), \
              _patched(sending.time, sleep=lambda *_: None):
             with self.assertRaises(RuntimeError) as ctx:
-                sending.send_to_printer(b"")
+                sending.send_file(self._tmpfile(b""))
         self.assertEqual(len(connects), 1, "空数据不是「打印机忙」，不该重试")
         self.assertIn("empty payload", str(ctx.exception))
 
@@ -2418,12 +2431,6 @@ class SendRetrySafetyTests(unittest.TestCase):
         self.assertEqual(connects, [], "本地文件缺失不该去连打印机")
         self.assertIn("不存在", str(ctx.exception))
 
-    @staticmethod
-    def _tmpfile(payload: bytes) -> str:
-        fd, path = tempfile.mkstemp(suffix=".kpsl")
-        os.write(fd, payload)
-        os.close(fd)
-        return path
 
 
 class RasterToKpslStreamTests(unittest.TestCase):
@@ -2919,6 +2926,148 @@ class ListJobsTests(unittest.TestCase):
 
     def test_zero_limit_returns_empty(self):
         self.assertEqual(jobs.list_jobs(0), [])
+
+
+class StatsTests(unittest.TestCase):
+    """数据总览聚合口径：只算已打印、双面按张、设备按来源 IP 去重。
+
+    统计读的是内存 `_jobs`（最新权威），所以每个用例先把 `_jobs` 换成空库，
+    tearDown 原样还原：用例之间不互相污染，也不影响其它类的基线。
+    """
+
+    def setUp(self):
+        with jobs._lock:
+            self._saved = dict(jobs._jobs)
+            jobs._jobs.clear()
+
+    def tearDown(self):
+        with jobs._lock:
+            jobs._jobs.clear()
+            jobs._jobs.update(self._saved)
+
+    def _add(self, jid: str, **kw) -> dict:
+        """往内存塞一条作业（不落库：总览读内存，老记录也得能凭空推导）。"""
+        job = {"id": jid, "name": "s.pdf", "size": 1, "copies": 1, "duplex": "off",
+               "paper": "A4", "dpi": 600, "fit": False, "rotate": 0, "scale": 100,
+               "pages": None, "per_page": {}, "status": "done", "message": "",
+               "client_ip": "10.0.0.1", "created_ts": time.time()}
+        job.update(kw)
+        with jobs._lock:
+            jobs._jobs[jid] = job
+        return job
+
+    def test_empty_store_is_all_zero(self):
+        self.assertEqual(jobs.stats(),
+                         {"print_count": 0, "sheets": 0, "devices": 0})
+
+    def test_only_done_counts_as_printed(self):
+        for status in ("done", "pending", "printing", "error", "unprinted"):
+            self._add("ss-" + status, status=status, sheets=1, pages=(1, 1))
+        result = jobs.stats()
+        self.assertEqual(result["print_count"], 1,
+                         "只有 done 算「实际打出去一次」")
+        self.assertEqual(result["sheets"], 1,
+                         "排队/处理/失败/未打印的作业不能进用纸量")
+
+    def test_sheets_follow_duplex_and_copies(self):
+        """单面 2 页 3 份 = 6 张；双面 2 页 3 份 = 3 张；双面奇数页向上取整。"""
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq1", pages=(1, 2), copies=3)), 6)
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq2", pages=(1, 2), copies=3, duplex="long")), 3)
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq3", pages=(1, 3), copies=1, duplex="long")), 2)
+        self.assertEqual(
+            jobs._sheets_of(self._add("sq4", pages=(1, 3), copies=2, duplex="short")), 4)
+
+    def test_legacy_records_derive_sheets(self):
+        """升级前的记录没有 sheets 列值，得按 pages/copies/duplex 回推（总览不断崖）。"""
+        self._add("sl1", pages=[1, 4], copies=2)                     # 4 页 × 2 份 = 8
+        self._add("sl2", pages=[1, 4], copies=1, duplex="long")      # 4 页双面 = 2
+        self._add("sl4", pages=[1, 2], copies=1, duplex="short", sheets=None)  # 2 页双面 = 1
+        no_pages = self._add("sl3", copies=1)                        # 无 pages → 按 1 页
+        no_pages.pop("pages")
+        self._add("sl5", pages="bad", copies=1)                      # 脏 pages 兜底 1 页
+        self.assertEqual(jobs.stats()["sheets"], 8 + 2 + 1 + 1 + 1)
+        self.assertEqual(jobs.stats()["print_count"], 5)
+
+    def test_devices_dedupe_by_client_ip(self):
+        self._add("sd1", client_ip="10.0.0.1", status="done")
+        self._add("sd2", client_ip="10.0.0.1", status="pending")
+        self._add("sd3", client_ip="10.0.0.2", status="error")
+        self._add("sd4", client_ip="-")
+        self._add("sd5", client_ip="")
+        self._add("sd6", client_ip="   ")
+        self._add("sd7", client_ip=None)
+        self._add("sd8", client_ip=123)
+        no_ip = self._add("sd9")
+        no_ip.pop("client_ip")
+        self.assertEqual(jobs.stats()["devices"], 2,
+                         "去重、不限状态；`-`/空串/空白/None/非字符串/缺键都不算一台设备")
+
+    def _run_pipeline(self, *, fail_send: bool = False, **job_kw) -> dict:
+        """跑一遍 `_process_job`（转换/渲染/发送全走桩），返回内存里的那条记录。"""
+        tmp = tempfile.mkdtemp(prefix="stats-pipe-")
+        jid = "stp" + uuid.uuid4().hex[:6]
+        workdir = os.path.join(tmp, jid)
+        os.makedirs(workdir)
+        old_dir = jobs.JOBS_DIR
+        jobs.JOBS_DIR = tmp
+
+        def cleanup():
+            jobs.JOBS_DIR = old_dir
+            with jobs._lock:
+                jobs._jobs.pop(jid, None)
+            shutil.rmtree(tmp, ignore_errors=True)
+            _delete_db_jobs(jid)
+
+        self.addCleanup(cleanup)
+        job = {"id": jid, "name": "t.pdf", "size": 10, "copies": 2, "duplex": "long",
+               "paper": "A4", "dpi": 600, "fit": False, "rotate": 0, "scale": 100,
+               "pages": None, "per_page": {}, "status": "pending", "message": "排队中",
+               "client_ip": "10.0.0.1", "created_ts": time.time()}
+        job.update(job_kw)
+        with jobs._lock:
+            jobs._jobs[jid] = job
+
+        def fake_pdf(_job, dirpath):
+            path = os.path.join(dirpath, "job.pdf")
+            with open(path, "wb") as f:
+                f.write(b"%PDF-1.4")
+            return path
+
+        def fake_raster(_pdf, raster, _opts):
+            with open(raster, "wb") as f:
+                f.write(b"RAST" + b"\x00" * 8)
+
+        def fake_kpsl(_raster, kpsl, _opts, _jid):
+            with open(kpsl, "wb") as f:
+                f.write(b"LSPK" + b"\x00" * 8)
+            return os.path.getsize(kpsl)
+
+        def boom(_path):
+            raise RuntimeError("printer down")
+
+        with _patched(conversion, job_pdf=fake_pdf,
+                      resolve_pages=lambda pdf, pages: (1, 3),
+                      check_print_budget=lambda n, paper: None,
+                      pdf_to_raster=fake_raster,
+                      patch_raster_header=lambda *a: 2,
+                      raster_to_kpsl=fake_kpsl), \
+             _patched(sending, send_file=boom if fail_send else (lambda path: 12)):
+            jobs._process_job(jid)
+        return jobs._jobs[jid]
+
+    def test_success_persists_sheets_into_record(self):
+        job = self._run_pipeline(pages=(1, 3), copies=2, duplex="long")
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["sheets"], 4, "3 页双面 = 2 张/份，× 2 份 = 4")
+
+    def test_failure_leaves_sheets_unset(self):
+        job = self._run_pipeline(fail_send=True, pages=(1, 3), copies=2)
+        self.assertEqual(job["status"], "error")
+        self.assertIsNone(job.get("sheets"),
+                          "没打出去的作业不能进用纸量（保持 None，不写 0）")
 
 
 class FilterTests(unittest.TestCase):

@@ -28,9 +28,11 @@ jobs:
           python-version: '3.12'
 
       - name: 安装依赖（清华镜像加速）
+        # requirements-dev.txt 提供 httpx（TestClient 的测试依赖）。不装的话
+        # tests/test_http.py 的 39 条接口用例会**全部 skip**，CI 绿但接口零覆盖。
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt \
+          pip install -r requirements.txt -r requirements-dev.txt \
             -i https://pypi.tuna.tsinghua.edu.cn/simple
 
       - name: 安装测试所需的系统工具（gs / pdfinfo / libreoffice）
