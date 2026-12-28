@@ -732,7 +732,7 @@ def update_preview_record(job_id: str, patch: dict[str, Any]) -> None:
     """
     if not job_id or not patch:
         return
-    allowed = ("paper", "fit", "rotate", "pages", "per_page")
+    allowed = ("paper", "fit", "rotate", "rotate_shrink", "pages", "per_page")
     fields = {key: value for key, value in patch.items() if key in allowed}
     if not fields:
         return

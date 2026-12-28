@@ -7,6 +7,11 @@
 
 ### Added
 
+- **旋转后是否撑满纸张**（`rotate_shrink`，逐页参数，缺省 `0` = 撑满）：转 90°/270° 时**设备盒跟着换向**（A4 可打印区 571×822 → 822×571），内容仍按 100% 渲染。旧实现不管旋多少度都把设备盒钉在竖版，靠 `min/max`（A4 ≈ 0.707）把内容缩小后居中，于是「点一下右转，出纸内容缩成 71%」。想要旧行为传 `rotate_shrink=1`（纸不变，内容缩到纸内）；180° 不换向，两种模式等价。
+- 接口：`POST /api/preview`（表单 `1/0`）、`POST /api/preview/<token>/settings`（JSON 布尔）、`POST /api/print`（直传文件路径 + token 路径以预览 `meta.json` 为权威）均接受 `rotate_shrink`；`preview_payload` 回显它。
+- `jobs.db` 新增 `rotate_shrink` 列（`INTEGER DEFAULT 0`，老库由 `_ensure_columns` 自动 `ALTER TABLE` 补；老记录读出来是 `False` = 撑满，与新默认一致）。`update_preview_record` 的白名单同步加上它，否则就地重渲染后历史里那条未打印记录会一直显示旧值。
+- 测试：新增 14 条——`sheet_box`/`sheet_geometry` 换向（含 A3、180°、shrink 模式）、设备盒参数、变换矩阵的首尾 translate、撑满不乘 min/max、逐页 `rotate_shrink` 归一/合并/覆盖、响应几何字段、db 往返与老库默认、`meta.rotate_shrink` 透传并落库、`update_preview_record` 同步；另有**真 gs 断言**：整页涂黑的 A4 转 90° 后墨色覆盖 > 99%（缩小适应 < 90%）、内容中心落在纸面中心（四种旋转逐个量，锁定 `translate` 量）、预览 PNG 与出纸同向、全局/逐页两条路径在 `rotate_shrink` 下仍逐字节一致。另加混合横竖页的页头步进用例（`patch_raster_header` 按每页自己的 `bpl×height` 走）、老 meta 强制重画、无旋转时切 `rotate_shrink` 不重画。
+
 - `/api/jobs` 支持**服务端筛选**：`status`（枚举）/ `paper` / `duplex`（枚举）/ `client_ip`（子串，忽略大小写）/ `q`（文件名子串，忽略大小写）/ `date_from` / `date_to`（`YYYY-MM-DD`，**本地时区日历日**，含当天）。多个条件 AND；非法枚举或日期直接 **400**（不静默返回空结果——静默最坑，用户以为筛过了）。筛选实现为纯内存比对（`jobs.match_filters`），与前端旧逻辑逐项对齐（含“晚上 23:30 仍属当天，不被 UTC 截断”）。
 - `/api/jobs` 响应新增两个字段：`total`（**命中筛选条件**的总条数，以前只在传 `limit` 时给，现在总是返回）与 `papers`（**全库**去重纸张名，供筛选下拉——必须不随筛选收缩，否则筛窄后用户退不回来）。`limit` 仍未仅传时才回显，旧调用方不受影响。
 - 测试：筛选语义 8 条 + 筛选与分页组合 5 条 + HTTP 层筛选/非法值 2 条，共 15 条新用例。
@@ -47,7 +52,10 @@
 
 ### Changed
 
-- **旋转的默认几何变了（行为变更）**：以前「转 90°」= 纸张方向不变、内容缩到 71%；现在是纸张跟着换向、内容仍 100%。`page_transform` 的首尾两个 `translate` 因此不再重合：首 translate 用**设备盒中心**、尾 translate 用**可打印区中心**（不换盒时两者同一个点，旧公式退化成特例）。预览响应里的 `paper_pt`/`content_pt`/`margin_pt` 一并换向，否则界面文案会和缩略图各说一套。
+- **旋转的默认几何变了（行为变更）**：以前「转 90°」= 纸张方向不变、内容缩到 71%；现在是纸张跟着换向、内容仍 100%。
+- **旋转后的平移补偿修正（影响 90°/180°/270° 的既有用户）**：`/PageOffset` 是在 `BeginPage` 变换**之后**施到整页上的（不随内容旋转），而 A4 的可打印边距 (12,10) 左右不等，旧公式不补这一项 → 实测 90° 偏 2pt、**270° 偏 22pt、180° 偏 24pt**（一边被裁、一边留白，左右转结果还不一样）。现在 `page_transform` 用「设备盒中心 − PageOffset 实际效果」作首 translate、用「可打印区中心」作尾 translate，四种旋转都把内容摆到纸面中心（真 gs 像素断言锁住）；`fit=True`（`-dPDFFitPage`，不下发 PageOffset）不做补偿。
+- 预览响应里的 `paper_pt`/`content_pt`/`margin_pt` 一并换向，否则界面文案会和缩略图各说一套。
+- `apply_settings` 用「影响画面的部分」判断要不要重画（`_geom_key`）：`rotate_shrink` 只在 90°/270° 生效，rotate 为 0°/180° 时切换它不再把最多 12 页白白重画一遍。
 
 - 文档：把「`podman-compose up` 会在你没传 `--build` 时也重建镜像」的完整因果写进 README——判断依据是**源码 mtime vs 镜像时间**，而 `git checkout`/合并分支会刷新 mtime；两条重建路径都走 OCI 构建、静默丢失 HEALTHCHECK。补上「每次 checkout/合并后重新 `--format docker` 构建」与「用 `podman image inspect … Created` + `podman inspect … Healthcheck` 双重核对」的可复制命令，以及日常运维表里的 HEALTHCHECK 自检行。
 
@@ -81,6 +89,8 @@
 - `docker-compose.yml` 的 `build` 由写死绝对路径改为相对 `context`（`..` / `../print_vue`），换机器/换用户名不再失效；`PRINTER_IP`/`PRINTER_PORT`/`DATA_HOST_DIR` 支持环境变量覆盖。
 
 ### Fixed
+
+- **`raster_to_kpsl` 同名函数被定义了两次，流式版被旧的内存版静默覆盖**：`conversion.py` 里先是流式实现（滤镜直写目标文件 + `mmap` 就地改 S/C 块），紧接着又定义了一遍旧的 PIPE 版（`subprocess.run(stdout=PIPE)` → `patch_s_field` 复制 → `patch_duplex` 再复制）；Python 后者覆盖前者，于是「峰值内存 = 一页 + 1 MB」的承诺实际变成「成品 3 倍」，而按 `MAX_RASTER_BYTES` 闸门放行的作业在 KPSL 阶段可能 OOM。现删掉旧实现，并加两条防回归用例：源码里该符号只能出现一份、滤镜的 `stdout` 不得是 `PIPE`（旧用例只断言返回字节数，两种实现都能过 → 假通过）。
 
 - **`_send_chunks` 不处理 `send()` 的部分写入**（静默丢字节）：`socket.send` 允许只写一部分（对端接收缓冲满/窗口限制），旧实现把返回值当成“这一片写完了”直接进下一片，中间那段字节就丢了——打印机收到缺字节的 KPSL（错页/花屏），而服务端报成功。现在把返回的 n 减到 0 为止。新增“每次只写 7 字节”的套接字回归用例。
 - 待发送文件不存在/不可读时不再耗掉 10 秒重试：先查文件再连打印机。

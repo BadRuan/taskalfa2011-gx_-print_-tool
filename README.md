@@ -276,6 +276,12 @@ cd ~/Documents/print_server && podman-compose up -d
   缩小后塞回竖版纸盒，转一下就出纸变成 71%。需要「纸不变、内容缩到纸内」时，在工具栏把
   「旋转后」切到「缩小以适应」（`rotate_shrink=1`），即旧行为。想更小仍用缩放控件（50–100%）。
   该参数逐页生效（`per_page` 里同名字段），180° 不换向、两种模式等价。
+  **旋转后的平移补偿**：`/PageOffset` 是在 `BeginPage` 变换之后施加的（不随内容旋转），
+  而可打印边距左右不等，所以 `page_transform` 用「设备盒中心 − PageOffset 实际效果」
+  作首 translate、用「可打印区中心」作尾 translate——四种旋转都把内容摆到纸面中心；
+  不补的话左转/右转结果不一样（实测 90° 偏 2pt、270° 偏 22pt、180° 偏 24pt）。
+  真 gs 像素断言（内容中心落在纸面中心、撑满时墨色覆盖 > 99%）在
+  `tests/test_functions.py::RotateFillGeometryTests`。
 - **改设置就地重画**：旋转/缩放/纸张/页码范围改动不再重传文件，而是带着预览 token 调
   `POST /api/preview/<token>/settings`，服务端只重画 effective 参数真正变化的那几页
   （单独转一页约 0.28s）。

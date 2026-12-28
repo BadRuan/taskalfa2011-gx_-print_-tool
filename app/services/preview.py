@@ -77,10 +77,22 @@ def ensure_dirs() -> None:
 def meta_for_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
     """取某页 effective 参数（per_page 优先，越界/非法回退全局，不抛错）。
 
-    返回 {'rotate': int, 'scale': number, 'fit_to_page': bool}；
+    返回 {'rotate': int, 'scale': number, 'fit_to_page': bool, 'rotate_shrink': bool}；
     meta['per_page'] 的键为 1-based 页码字符串。与正式渲染共用同一套归一逻辑。
     """
     return conversion.effective_page(meta, page)
+
+
+def _geom_key(eff: dict[str, Any]) -> tuple:
+    """eff 里真正影响画面的部分（判断某一页要不要重画的唯一依据）。
+
+    `rotate_shrink` 只在 90°/270° 改变设备盒；rotate 为 0°/180° 时切「撑满/缩小」
+    画面完全相同。若按整个 eff 字典比较，12 页预览就会被白白重画一遍。
+    """
+    rot = conversion.coerce_rotate(eff.get("rotate"))
+    shrink = bool(eff.get("rotate_shrink")) if rot in (90, 270) else False
+    return (rot, conversion.coerce_scale(eff.get("scale")),
+            bool(eff.get("fit_to_page")), shrink)
 
 
 def _preview_gs_cmd(pdf: str, out_pattern: str, first: int, last: int,
@@ -95,7 +107,7 @@ def _preview_gs_cmd(pdf: str, out_pattern: str, first: int, last: int,
     out_pattern 含 %d 时 gs 按**输出序**从 1 编号（-dFirstPage=5 时第一张是
     %d=1，实测与逐页渲染字节一致），调用方负责改名。
     """
-    w, h, ps = conversion.page_transform(paper, rotate, scale, rotate_shrink)
+    w, h, ps = conversion.page_transform(paper, rotate, scale, rotate_shrink, fit)
     cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pnggray",
            "-r%d" % PREVIEW_DPI,
            "-dDEVICEWIDTHPOINTS=%d" % w, "-dDEVICEHEIGHTPOINTS=%d" % h,
@@ -544,11 +556,18 @@ def apply_settings(token: str, settings: dict[str, Any]) -> dict[str, Any]:
         paper_changed = new_meta.get("paper") != meta_data.get("paper")
         range_changed = (first, last) != (old_first, old_last)
         end = min(last, first + PREVIEW_MAX_PAGES - 1)
-        if range_changed or paper_changed:
+        # 老 meta（本次升级前建的）没有 rotate_shrink 键：库里那批 PNG 是按旧的
+        # 「旋转即缩小」渲的，而新代码按缺省 False（撑满）算几何。不强制重画就会出现
+        # 「屏幕上是 71% 竖版、响应说 100% 横版」，点打印却真的按横版出纸。
+        stale_geometry = "rotate_shrink" not in meta_data
+        if stale_geometry:
+            new_meta.setdefault("rotate_shrink", False)
+        if range_changed or paper_changed or stale_geometry:
             pages = list(range(first, end + 1))
         else:
             pages = [page for page in range(first, end + 1)
-                     if meta_for_page(meta_data, page) != meta_for_page(new_meta, page)]
+                     if _geom_key(meta_for_page(meta_data, page))
+                     != _geom_key(meta_for_page(new_meta, page))]
         # 缺图的页无论如何要补画（老预览/中途失败的残留）
         missing = [page for page in range(first, end + 1)
                    if not os.path.isfile(os.path.join(pdir, "p%d.png" % page))]

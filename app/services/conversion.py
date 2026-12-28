@@ -450,21 +450,26 @@ def effective_page(meta: dict[str, Any], page: int) -> dict[str, Any]:
 
 
 def page_transform(paper: str, rotate: int = 0, scale: int | float = 100,
-                   rotate_shrink: bool = False) -> tuple[int, int, str]:
+                   rotate_shrink: bool = False,
+                   fit: bool = False) -> tuple[int, int, str]:
     """返回 (设备盒宽pt, 设备盒高pt, BeginPage 变换 PS)。
 
     纸张盒由 `sheet_box` 决定：默认（`rotate_shrink=False`）90°/270° **交换宽高**
-    ——内容原地转 90° 后仍按 100% 撑满横向画面；`rotate_shrink=True` 时不换盒，
+    ——内容原地转 90° 后仍按 100% 摆满横向画面；`rotate_shrink=True` 时不换盒，
     改为把内容按 min/max（A4 ≈ 0.707）缩小后居中，即旧行为。
 
-    变换矩阵绕**可打印区的中心**旋转缩放、再摆到**设备盒的中心**：
+    变换矩阵：先绕**可打印区中心**旋转缩放，再把它摆到**设备盒中心**：
 
-        设备盒中心 translate → 缩放 → 旋转 → 可打印区中心 translate
+        (盒中心 - PageOffset 实际效果) translate → 缩放 → 旋转
+            → -(可打印区中心) translate
 
-    两个中心在「不换盒」时是同一个点（旧公式），换盒后必须分开——否则转 90°
-    的画布会把内容顶到右下角（差 (W-w)/2 个点），真机出纸就偏出纸边。
-    与 PageOffset 无关：偏移量负责「把 PDF 页的可打印区对齐到设备原点」，
-    恒为 PAGE_MARGIN，不随旋转变化。
+    PageOffset 的补偿为什么不能省：`/PageOffset` 是在 BeginPage 变换**之后**施到
+    整页上的（不随内容旋转），而 A4 的可打印区边距 (12,10) 左右不等，不补就会出现
+    “90° 偏 2pt、270° 偏 22pt、180° 偏 24pt”——同一份文档左右转结果不一样，
+    用户看到的就是一边被裁、一边留白。实测（A4 + cups 600dpi）PageOffset
+    [-12 -10] 的实际效果是整页移动 (-12, **+10**)：y 轴是自上而下记的，所以这里
+    补 (mx, -my)。`fit=True` 时不下发 PageOffset（改由 `-dPDFFitPage` 缩放），
+    不需要这项补偿。
 
     变换为单位矩阵时返回空 PS 串。
     """
@@ -478,8 +483,12 @@ def page_transform(paper: str, rotate: int = 0, scale: int | float = 100,
     total = (coerce_scale(scale) / 100.0) * factor
     if rot == 0 and abs(total - 1.0) < 1e-9:
         return w, h, ""
+    mx, my = PAGE_MARGIN
+    dx, dy = (0.0, 0.0) if fit else (-float(mx), float(my))
+    ax, ay = w / 2.0 - dx, h / 2.0 - dy
+    bx, by = -(mx + bw / 2.0), -(my + bh / 2.0)
     ps = ("%.6g %.6g translate %.6g %.6g scale %d rotate %.6g %.6g translate"
-          % (w / 2.0, h / 2.0, total, total, -rot, -bw / 2.0, -bh / 2.0))
+          % (ax, ay, total, total, -rot, bx, by))
     return w, h, ps
 
 
@@ -599,7 +608,8 @@ def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
             for page in range(first, last + 1):
                 eff = effective_page(opts, page)
                 w, h, ps = page_transform(paper, eff["rotate"], eff["scale"],
-                                          eff["rotate_shrink"])
+                                          eff["rotate_shrink"],
+                                          bool(eff["fit_to_page"]))
                 piece = _render_page(pdf, page, paper, eff["fit_to_page"], ps,
                                      box=(w, h))
                 f.write(piece if page == first else piece[4:])
@@ -609,7 +619,8 @@ def pdf_to_raster(pdf: str, raster: str, opts: dict[str, Any]) -> None:
     # 几何与预览、per_page 分支共用 page_transform（含旋转后是否撑满）。
     paper = opts["paper"]
     w, h, ps = page_transform(paper, opts.get("rotate", 0), opts.get("scale", 100),
-                              bool(opts.get("rotate_shrink")))
+                              bool(opts.get("rotate_shrink")),
+                              bool(opts.get("fit")))
     first, last = (opts.get("pages") or (None, None))
     _run(_raster_cmd(pdf, raster, paper, bool(opts.get("fit")), ps,
                      first=first, last=last, box=(w, h)))
@@ -742,34 +753,6 @@ def raster_to_kpsl(
             _patch_duplex_buf(mm, 1)
         mm.flush()
     return size
-
-
-def raster_to_kpsl(
-    raster: str, kpsl: str, opts: dict[str, Any], job_id: str
-) -> int:
-    """光栅经 rastertokpsl 滤镜打包成 KPSL 流并做 S/C 块修正，返回字节数。"""
-    # 只传 PageSize。传 Resolution= 会让滤镜把 G 块分辨率写成 (1,1)、条带高度
-    # 变成 608/640，整页几何随之错位。
-    options = ["PageSize=%s" % opts["paper"]]
-    if opts.get("duplex") in ("long", "short"):
-        options.append("Duplex=" + ("DuplexTumble" if opts["duplex"] == "short"
-                                    else "DuplexNoTumble"))
-    if not os.path.exists(FILTER):
-        raise RuntimeError("filter missing")
-    cmd = [FILTER, str(job_id), "print", _safe_title(opts.get("title", "document")),
-           str(opts.get("copies", 1)), " ".join(options), raster]
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
-    if p.returncode != 0:
-        raise RuntimeError("filter exit %d" % p.returncode)
-    data = p.stdout
-    if not data.startswith(b"LSPK"):
-        raise RuntimeError("bad magic")
-    data = patch_s_field(data)
-    if opts.get("duplex") in ("long", "short"):
-        data = patch_duplex(data, 1)
-    with open(kpsl, "wb") as f:
-        f.write(data)
-    return len(data)
 
 
 # ---------------------------------------------------------------- preview
